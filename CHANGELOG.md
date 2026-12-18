@@ -1,5 +1,25 @@
 # Journal des versions de Tourmaline
 
+## 0.3.0 — 2026-12-18 · « Sous Silex »
+
+- `tourmaline-stack` : client TCP — `tcp_connect` (adresse et port ; port
+  local tiré de la plage éphémère à partir de 49152), `tcp_state`
+  (`Connecting`, `Established`, `Closing`, `Closed`), `tcp_send`,
+  `tcp_recv`, `tcp_close` (FIN) ; quatre connexions au plus
+  (`MAX_TCP`), tampons de 16 Kio (`TCP_BUFFER`) ; une connexion refusée ou
+  finie se dit `Closed` et son emplacement est repris ; un identifiant
+  périmé ne vise jamais une connexion nouvelle (numéro de série) ; toutes
+  les connexions oubliées à l'arrêt et quand le bail se perd ; sans adresse,
+  `NotConnected`.
+- `tourmaline-sim` : serveur d'écho TCP sur la passerelle du réseau simulé
+  (`LanConfig::tcp_echo_port`), une vraie interface `smoltcp` ; essais :
+  64 Kio dans chaque sens, port fermé dit `Closed`, refus sans adresse.
+- Sous Silex : le service `reseau` de l'assemblage (dépôt `os`, branche
+  `travail/reseau`) mène ce gestionnaire sur la carte virtio-net de Quartz
+  0.21.0 (`quartz-netd`) ; scénario QEMU `reseau` : bail du DHCP de
+  l'émulateur, `localhost` résolu par son DNS, écho TCP de 4 096 octets vers
+  un serveur de l'hôte, avec et sans KVM.
+
 ## 0.2.0 — 2026-12-18 · « WPA2-Personnel »
 
 - Nouvelle crate `tourmaline-wpa` : WPA2-Personnel côté client, CCMP

@@ -7,6 +7,7 @@
     clippy::panic,
     clippy::indexing_slicing,
     clippy::arithmetic_side_effects,
+    clippy::cast_possible_truncation,
     reason = "essais : un échec doit paniquer, les données sont maîtrisées"
 )]
 
@@ -16,7 +17,7 @@ use tourmaline_link::{Instant, MacAddress};
 use tourmaline_manager::machine::{Phase, Timeouts};
 use tourmaline_manager::{Event, Manager, OpenOnly, VolatileSecrets};
 use tourmaline_sim::{Lan, LanConfig, SimEthernet};
-use tourmaline_stack::{Resolution, Stack};
+use tourmaline_stack::{Resolution, Stack, TcpError, TcpState};
 
 const MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x10]);
 
@@ -197,4 +198,69 @@ fn unknown_names_are_reported_as_not_found() {
 fn resolving_without_an_address_is_refused() {
     let (mut manager, _handle) = manager(LanConfig::default());
     assert!(manager.ip_mut().resolve("essai.silex").is_err());
+}
+
+#[test]
+fn a_tcp_connection_carries_data_both_ways() {
+    let config = LanConfig {
+        tcp_echo_port: Some(7),
+        ..LanConfig::default()
+    };
+    let (mut manager, _handle) = manager(config);
+    let now = run_until(&mut manager, 0, 5_000, |m| {
+        m.status().phase == Phase::Connected
+    });
+    let tcp = manager
+        .ip_mut()
+        .tcp_connect(Ipv4Addr::new(10, 0, 2, 2), 7)
+        .unwrap();
+    let now = run_until(&mut manager, now, now + 5_000, |m| {
+        m.ip_mut().tcp_state(tcp) == TcpState::Established
+    });
+    let sent: Vec<u8> = (0..65_536_u32).map(|i| (i % 251) as u8).collect();
+    let mut offset = 0;
+    let mut received = Vec::new();
+    let mut buffer = [0; 4_096];
+    run_until(&mut manager, now, now + 60_000, |m| {
+        if offset < sent.len() {
+            offset += m.ip_mut().tcp_send(tcp, &sent[offset..]).unwrap();
+        }
+        loop {
+            let n = m.ip_mut().tcp_recv(tcp, &mut buffer).unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buffer[..n]);
+        }
+        received.len() == sent.len()
+    });
+    assert_eq!(received, sent);
+    manager.ip_mut().tcp_close(tcp);
+}
+
+#[test]
+fn a_tcp_connection_to_a_closed_port_is_reported_closed() {
+    let (mut manager, _handle) = manager(LanConfig {
+        tcp_echo_port: Some(7),
+        ..LanConfig::default()
+    });
+    let now = run_until(&mut manager, 0, 5_000, |m| {
+        m.status().phase == Phase::Connected
+    });
+    let tcp = manager
+        .ip_mut()
+        .tcp_connect(Ipv4Addr::new(10, 0, 2, 2), 9)
+        .unwrap();
+    run_until(&mut manager, now, now + 5_000, |m| {
+        m.ip_mut().tcp_state(tcp) == TcpState::Closed
+    });
+}
+
+#[test]
+fn tcp_without_an_address_is_refused() {
+    let (mut manager, _handle) = manager(LanConfig::default());
+    assert_eq!(
+        manager.ip_mut().tcp_connect(Ipv4Addr::new(10, 0, 2, 2), 7),
+        Err(TcpError::NotConnected)
+    );
 }

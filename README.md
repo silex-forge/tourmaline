@@ -2,11 +2,13 @@
 
 La pierre réseau de Silex : le
 gestionnaire de réseau (interfaces Ethernet et Wi-Fi, profils de connexion,
-machine à états de connexion), l'authentification WPA2-Personnel, la pile
-TCP/IP et, à venir, le service du système.
+machine à états de connexion), l'authentification WPA2-Personnel et la pile
+TCP/IP. Le service du système, `reseau`, vit dans l'assemblage de Silex
+(dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.2.0 — gestionnaire de réseau et WPA2-Personnel côté client, testés
-sur l'hôte.
+État : 0.3.0 — gestionnaire de réseau, WPA2-Personnel côté client et client
+TCP, testés sur l'hôte ; sous Silex, sous QEMU, adresse par DHCP, nom résolu
+et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 
 ## Ce que fait Tourmaline
 
@@ -44,6 +46,16 @@ sur l'hôte.
 - **DHCP et DNS** : la pile `smoltcp` (version figée) derrière le trait
   `IpLayer` : bail obtenu, renouvelé, retiré à l'expiration ; résolution de
   noms (A) vers les serveurs donnés par DHCP.
+- **TCP** (0.3.0) : client TCP (`tcp_connect`, `tcp_send`, `tcp_recv`,
+  `tcp_close`) ; quatre connexions au plus, tampons de 16 Kio chacune, port
+  local tiré de la plage éphémère ; une connexion finie ou refusée se dit
+  `Closed`, son emplacement est repris ; toutes oubliées quand l'adresse se
+  perd.
+- **Sous Silex** (0.3.0) : le service `reseau` de l'assemblage relie le
+  gestionnaire au pilote virtio-net de Quartz (protocole des trames de
+  `quartz-wire`, une fenêtre d'une page) ; scénario QEMU `reseau` : bail du
+  DHCP de l'émulateur, `localhost` résolu par son DNS, écho TCP de 4 096
+  octets vérifié par un serveur de l'hôte, avec et sans KVM.
 
 ## Crates
 
@@ -51,9 +63,9 @@ sur l'hôte.
 |---|---|
 | `tourmaline-link` | trait du pilote de lien (Ethernet, Wi-Fi), modèle du balayage, SSID, adresses, instants |
 | `tourmaline-manager` | profils, choix du réseau, machine à états, secrets, gestionnaire (`Manager`) |
-| `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS) |
+| `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS, client TCP) |
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
-| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
+| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur d'écho TCP), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
 | `onyx-ajouts` | **proposition pour Onyx** : SHA-1, HMAC-SHA1, PBKDF2, AES key wrap, avec vecteurs ([onyx-ajouts/README.md](onyx-ajouts/README.md)) |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),

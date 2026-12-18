@@ -8,11 +8,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
-use smoltcp::phy::ChecksumCapabilities;
+use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
+use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
+use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
     ArpOperation, ArpPacket, ArpRepr, DhcpMessageType, DhcpPacket, DhcpRepr, EthernetAddress,
-    EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr,
-    UdpPacket, UdpRepr,
+    EthernetFrame, EthernetProtocol, EthernetRepr, HardwareAddress, IpAddress, IpCidr, IpProtocol,
+    Ipv4Packet, Ipv4Repr, UdpPacket, UdpRepr,
 };
 
 /// Longueur d'un en-tête Ethernet.
@@ -41,6 +44,9 @@ pub struct LanConfig {
     pub dhcp: bool,
     /// Noms connus du serveur DNS.
     pub hosts: Vec<(String, Ipv4Addr)>,
+    /// Port d'un serveur d'écho TCP sur la passerelle (une connexion à la
+    /// fois), s'il y en a un.
+    pub tcp_echo_port: Option<u16>,
 }
 
 impl Default for LanConfig {
@@ -55,6 +61,7 @@ impl Default for LanConfig {
             lease_secs: 86_400,
             dhcp: true,
             hosts: Vec::new(),
+            tcp_echo_port: None,
         }
     }
 }
@@ -87,16 +94,21 @@ pub struct Lan {
     config: LanConfig,
     counters: Counters,
     outgoing: VecDeque<Vec<u8>>,
+    echo: Option<EchoServer>,
 }
 
 impl Lan {
     /// Un réseau réglé par `config`.
     #[must_use]
     pub fn new(config: LanConfig) -> Self {
+        let echo = config
+            .tcp_echo_port
+            .map(|port| EchoServer::new(&config, port));
         Self {
             config,
             counters: Counters::default(),
             outgoing: VecDeque::new(),
+            echo,
         }
     }
 
@@ -121,6 +133,10 @@ impl Lan {
 
     /// La prochaine trame pour le client.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
+        if let Some(echo) = self.echo.as_mut() {
+            echo.poll();
+            self.outgoing.extend(echo.outbox.drain(..));
+        }
         self.outgoing.pop_front()
     }
 
@@ -131,6 +147,12 @@ impl Lan {
     fn try_handle(&mut self, frame: &[u8]) -> Option<()> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
         let repr = EthernetRepr::parse(&ethernet).ok()?;
+        if let Some(echo) = self.echo.as_mut()
+            && echo.wants(repr.ethertype, ethernet.payload())
+        {
+            echo.inbox.push_back(frame.to_vec());
+            return Some(());
+        }
         match repr.ethertype {
             EthernetProtocol::Arp => self.arp(repr.src_addr, ethernet.payload()),
             EthernetProtocol::Ipv4 => self.ipv4(repr.src_addr, ethernet.payload()),
@@ -370,4 +392,160 @@ fn parse_question(query: &[u8]) -> Option<(String, &[u8])> {
     }
     let end = at.checked_add(4)?;
     Some((name, body.get(..end)?))
+}
+
+/// Un serveur d'écho TCP sur la passerelle : une vraie interface `smoltcp`
+/// côté serveur, qui reçoit le TCP et les réponses ARP du client.
+struct EchoServer {
+    iface: Interface,
+    sockets: SocketSet<'static>,
+    socket: SocketHandle,
+    port: u16,
+    inbox: VecDeque<Vec<u8>>,
+    outbox: VecDeque<Vec<u8>>,
+    clock_ms: i64,
+}
+
+impl core::fmt::Debug for EchoServer {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("EchoServer")
+            .field("port", &self.port)
+            .finish()
+    }
+}
+
+struct Wire<'a> {
+    inbox: &'a mut VecDeque<Vec<u8>>,
+    outbox: &'a mut VecDeque<Vec<u8>>,
+}
+
+struct Incoming(Vec<u8>);
+
+struct Outgoing<'a>(&'a mut VecDeque<Vec<u8>>);
+
+impl RxToken for Incoming {
+    fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
+        f(&self.0)
+    }
+}
+
+impl TxToken for Outgoing<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut frame = vec![0; len];
+        let result = f(&mut frame);
+        self.0.push_back(frame);
+        result
+    }
+}
+
+impl Device for Wire<'_> {
+    type RxToken<'a>
+        = Incoming
+    where
+        Self: 'a;
+    type TxToken<'a>
+        = Outgoing<'a>
+    where
+        Self: 'a;
+
+    fn receive(&mut self, _: SmolInstant) -> Option<(Incoming, Outgoing<'_>)> {
+        let frame = self.inbox.pop_front()?;
+        Some((Incoming(frame), Outgoing(self.outbox)))
+    }
+
+    fn transmit(&mut self, _: SmolInstant) -> Option<Outgoing<'_>> {
+        Some(Outgoing(self.outbox))
+    }
+
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut capabilities = DeviceCapabilities::default();
+        capabilities.medium = Medium::Ethernet;
+        capabilities.max_transmission_unit = 1514;
+        capabilities
+    }
+}
+
+fn listening_socket(port: u16) -> tcp::Socket<'static> {
+    let mut socket = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 16 * 1024]),
+        tcp::SocketBuffer::new(vec![0; 16 * 1024]),
+    );
+    // Un port non nul, jamais encore ouvert : l'écoute ne peut échouer.
+    let _ = socket.listen(port);
+    socket
+}
+
+impl EchoServer {
+    fn new(config: &LanConfig, port: u16) -> Self {
+        let mut inbox = VecDeque::new();
+        let mut outbox = VecDeque::new();
+        let mut wire = Wire {
+            inbox: &mut inbox,
+            outbox: &mut outbox,
+        };
+        let mut iface = Interface::new(
+            Config::new(HardwareAddress::Ethernet(EthernetAddress(
+                config.server_mac,
+            ))),
+            &mut wire,
+            SmolInstant::from_millis(0),
+        );
+        iface.update_ip_addrs(|addrs| {
+            let _ = addrs.push(IpCidr::new(
+                IpAddress::Ipv4(config.gateway),
+                config.prefix_len,
+            ));
+        });
+        let mut sockets = SocketSet::new(Vec::new());
+        let socket = sockets.add(listening_socket(port));
+        Self {
+            iface,
+            sockets,
+            socket,
+            port,
+            inbox,
+            outbox,
+            clock_ms: 0,
+        }
+    }
+
+    /// Vrai pour le TCP et les réponses ARP : ils sont pour l'interface du
+    /// serveur.
+    fn wants(&self, ethertype: EthernetProtocol, payload: &[u8]) -> bool {
+        match ethertype {
+            EthernetProtocol::Ipv4 => payload.get(9) == Some(&6),
+            EthernetProtocol::Arp => payload.get(6..8) == Some(&[0, 2]),
+            _ => false,
+        }
+    }
+
+    fn poll(&mut self) {
+        self.clock_ms = self.clock_ms.saturating_add(1);
+        let now = SmolInstant::from_millis(self.clock_ms);
+        let mut wire = Wire {
+            inbox: &mut self.inbox,
+            outbox: &mut self.outbox,
+        };
+        self.iface.poll(now, &mut wire, &mut self.sockets);
+        let socket = self.sockets.get_mut::<tcp::Socket>(self.socket);
+        let room = socket.send_capacity().saturating_sub(socket.send_queue());
+        let mut buffer = vec![0; room.min(4_096)];
+        if socket.can_recv()
+            && let Ok(n) = socket.recv_slice(&mut buffer)
+        {
+            let _ = socket.send_slice(buffer.get(..n).unwrap_or(&[]));
+        }
+        if socket.state() == tcp::State::CloseWait && !socket.can_recv() {
+            socket.close();
+        }
+        if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
+            socket.abort();
+            *socket = listening_socket(self.port);
+        }
+        let mut wire = Wire {
+            inbox: &mut self.inbox,
+            outbox: &mut self.outbox,
+        };
+        self.iface.poll(now, &mut wire, &mut self.sockets);
+    }
 }

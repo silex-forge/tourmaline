@@ -6,6 +6,8 @@
 //!   bail ;
 //! - résolveur DNS (enregistrements A) vers les serveurs donnés par DHCP,
 //!   au plus [`MAX_QUERIES`] questions en cours ;
+//! - client TCP : au plus [`MAX_TCP`] connexions, tampons de
+//!   [`TCP_BUFFER`] octets dans chaque sens ;
 //! - les trames viennent du gestionnaire ([`IpLayer::deliver`]) et partent
 //!   par le pilote de lien qu'il prête à chaque [`IpLayer::poll`].
 //!
@@ -14,6 +16,10 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+
+mod tcp;
+
+pub use tcp::{MAX_TCP, TCP_BUFFER, TcpError, TcpId, TcpState};
 
 use alloc::collections::VecDeque;
 use alloc::vec;
@@ -81,6 +87,8 @@ pub struct Stack {
     received: VecDeque<Vec<u8>>,
     active: bool,
     configured: bool,
+    tcp: Vec<Option<tcp::Slot>>,
+    next_port: u16,
 }
 
 impl Stack {
@@ -104,6 +112,8 @@ impl Stack {
             received: VecDeque::new(),
             active: false,
             configured: false,
+            tcp: (0..MAX_TCP).map(|_| None).collect(),
+            next_port: tcp::FIRST_PORT,
         }
     }
 
@@ -248,6 +258,7 @@ impl IpLayer for Stack {
         self.received.clear();
         self.clear_address();
         self.forget_queries();
+        self.forget_connections();
         self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).reset();
     }
 
@@ -272,6 +283,7 @@ impl IpLayer for Stack {
             Interface::new(config, &mut port, timestamp)
         });
         iface.poll(timestamp, &mut port, &mut self.sockets);
+        self.reap_connections();
         let event = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             None => None,
             Some(dhcpv4::Event::Configured(config)) => {
@@ -287,6 +299,7 @@ impl IpLayer for Stack {
             Some(dhcpv4::Event::Deconfigured) => {
                 self.clear_address();
                 self.forget_queries();
+                self.forget_connections();
                 Some(AddressEvent::Lost)
             }
         };
