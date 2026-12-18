@@ -1,5 +1,6 @@
-//! Scénarios Wi-Fi : des points d'accès imaginaires, le faux pilote, la vraie
-//! pile smoltcp et le vrai gestionnaire.
+//! Scénarios Wi-Fi : des points d'accès imaginaires qui mènent la vraie
+//! poignée de main WPA2, le faux pilote, le vrai supplicant, la vraie pile
+//! smoltcp et le vrai gestionnaire.
 
 #![allow(
     clippy::unwrap_used,
@@ -15,12 +16,13 @@ use tourmaline_manager::machine::{Failure, Phase, PromptReason, Timeouts};
 use tourmaline_manager::{
     Event, Manager, Passphrase, PassphraseRequest, Profile, SecretId, SecretStore, VolatileSecrets,
 };
-use tourmaline_sim::{AccessPoint, Lan, LanConfig, SimAuthenticator, SimWifi, WifiHandle};
+use tourmaline_sim::{AccessPoint, CounterNonces, Lan, LanConfig, SimWifi, WifiHandle};
 use tourmaline_stack::Stack;
+use tourmaline_wpa::Wpa2Supplicant;
 
 const MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x20]);
 
-type WifiManager = Manager<SimWifi, SimAuthenticator, Stack, VolatileSecrets>;
+type WifiManager = Manager<SimWifi, Wpa2Supplicant<CounterNonces>, Stack, VolatileSecrets>;
 
 fn ssid(name: &str) -> Ssid {
     Ssid::new(name.as_bytes()).unwrap()
@@ -47,7 +49,7 @@ fn ap(last: u8, name: &str, signal_dbm: i8, passphrase: Option<&str>) -> AccessP
 
 fn manager(aps: Vec<AccessPoint>) -> (WifiManager, WifiHandle) {
     let (link, handle) = SimWifi::new(MAC, aps);
-    let auth = handle.authenticator();
+    let auth = Wpa2Supplicant::new(CounterNonces::new(0x3c));
     let manager = Manager::new(
         link,
         auth,
@@ -291,4 +293,57 @@ fn the_passphrase_never_appears_in_status_events_or_debug_output() {
         manager.profiles(),
     );
     assert!(!shown.contains("cle-de-maison"), "{shown}");
+}
+
+#[test]
+fn wpa2_handshake_installs_the_access_point_keys_before_any_data() {
+    let (mut manager, handle) = manager(vec![ap(3, "Maison", -55, Some("cle-de-maison"))]);
+    manager.add_profile(Profile::wifi(ssid("Maison"), Security::Wpa2Personal));
+    manager
+        .secrets_mut()
+        .store(
+            &SecretId::wifi(&ssid("Maison")),
+            &Passphrase::new(b"cle-de-maison").unwrap(),
+        )
+        .unwrap();
+    run_until(&mut manager, 0, 5_000, |m| {
+        m.status().phase == Phase::Addressing
+    });
+    assert!(handle.handshake_complete());
+    assert!(handle.installed_keys().is_some());
+    run_until(&mut manager, 0, 5_000, connected);
+    let bssid = MacAddress([0x02, 0xaa, 0, 0, 0, 3]);
+    assert!(handle.lan(bssid, |lan| lan.counters().dhcp_acks).unwrap() >= 1);
+}
+
+#[test]
+fn a_downgrading_access_point_is_given_up_without_data() {
+    let mut rogue = ap(3, "Maison", -55, Some("cle-de-maison"));
+    let mut tkip = tourmaline_link::RSNE_WPA2_PSK_CCMP.to_vec();
+    tkip[13] = 2;
+    rogue.options.msg3_rsne = Some(tkip);
+    let (mut manager, handle) = manager(vec![rogue]);
+    manager.add_profile(Profile::wifi(ssid("Maison"), Security::Wpa2Personal));
+    manager
+        .secrets_mut()
+        .store(
+            &SecretId::wifi(&ssid("Maison")),
+            &Passphrase::new(b"cle-de-maison").unwrap(),
+        )
+        .unwrap();
+    run_until(&mut manager, 0, 60_000, |m| {
+        events(m).contains(&Event::GaveUp {
+            ssid: Some(ssid("Maison")),
+            failure: Failure::Authentication,
+        })
+    });
+    assert!(handle.installed_keys().is_none());
+    assert!(handle.handshakes() >= 3);
+    // La phrase n'est pas en cause : elle reste gardée.
+    assert!(
+        manager
+            .secrets_mut()
+            .load(&SecretId::wifi(&ssid("Maison")))
+            .is_some()
+    );
 }

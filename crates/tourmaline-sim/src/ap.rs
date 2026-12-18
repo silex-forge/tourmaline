@@ -1,0 +1,251 @@
+//! Le côté point d'accès de la poignée de main à 4 messages, pour les
+//! essais : il envoie le message 1, vérifie le message 2 (MIC, élément RSN),
+//! répond par le message 3 (GTK chiffrée par la KEK), vérifie le message 4.
+//! Des options lui font commettre les fautes d'un attaquant.
+
+use alloc::vec::Vec;
+
+use onyx_ajouts::aes128_wrap;
+use tourmaline_link::{MacAddress, RSNE_WPA2_PSK_CCMP, Ssid};
+use tourmaline_manager::Passphrase;
+use tourmaline_wpa::NonceSource;
+use tourmaline_wpa::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame};
+use tourmaline_wpa::keys::{Pmk, Ptk};
+use tourmaline_wpa::rsn::Rsne;
+
+/// Messages 1 répétés au plus avant d'abandonner.
+pub const MAX_RETRANSMITS: u8 = 4;
+
+/// Fautes que le point d'accès commet exprès.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApOptions {
+    /// Un bit du MIC du message 3 retourné (message forgé).
+    pub corrupt_msg3_mic: bool,
+    /// Un autre ANonce dans le message 3.
+    pub msg3_anonce: Option<[u8; 32]>,
+    /// Le message 3 reprend le compteur de rejeu du message 1.
+    pub msg3_replay_same_as_msg1: bool,
+    /// Un autre élément RSN dans le message 3 (repli forcé).
+    pub msg3_rsne: Option<Vec<u8>>,
+}
+
+/// Le côté point d'accès d'une poignée de main.
+#[derive(Debug)]
+pub struct ApHandshake {
+    pmk: Pmk,
+    aa: MacAddress,
+    spa: MacAddress,
+    anonce: [u8; 32],
+    gtk: [u8; 16],
+    replay: u64,
+    ptk: Option<tourmaline_wpa::keys::Ptk>,
+    complete: bool,
+    retransmits: u8,
+    options: ApOptions,
+    last_msg3: Option<KeyFrame>,
+}
+
+impl ApHandshake {
+    /// Le point d'accès `aa` du réseau `ssid` protégé par `passphrase`,
+    /// face à la station `spa`.
+    #[must_use]
+    pub fn new(
+        passphrase: &[u8],
+        ssid: &Ssid,
+        aa: MacAddress,
+        spa: MacAddress,
+        options: ApOptions,
+    ) -> Self {
+        let pmk = Passphrase::new(passphrase)
+            .map(|p| Pmk::from_passphrase(&p, ssid))
+            .unwrap_or_else(|_| Pmk::from_bytes([0; 32]));
+        let mut anonce = [0; 32];
+        for (i, byte) in anonce.iter_mut().enumerate() {
+            *byte = aa.0.get(i % 6).copied().unwrap_or(0) ^ u8::try_from(i).unwrap_or(0) ^ 0xa5;
+        }
+        Self {
+            pmk,
+            aa,
+            spa,
+            anonce,
+            gtk: [0x6b; 16],
+            replay: 0,
+            ptk: None,
+            complete: false,
+            retransmits: 0,
+            options,
+            last_msg3: None,
+        }
+    }
+
+    /// L'ANonce.
+    #[must_use]
+    pub fn anonce(&self) -> [u8; 32] {
+        self.anonce
+    }
+
+    /// La clé de groupe.
+    #[must_use]
+    pub fn gtk(&self) -> [u8; 16] {
+        self.gtk
+    }
+
+    /// La clé temporelle de la paire, une fois le message 2 vérifié.
+    #[must_use]
+    pub fn tk(&self) -> Option<[u8; 16]> {
+        self.ptk.as_ref().map(|ptk| *ptk.tk())
+    }
+
+    /// Vrai une fois le message 4 vérifié.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    fn frame(&self, key: &KeyFrame) -> Vec<u8> {
+        ethernet_frame(self.spa, self.aa, &key.to_bytes())
+    }
+
+    fn msg1(&mut self) -> Vec<u8> {
+        self.replay = self.replay.saturating_add(1);
+        self.frame(&KeyFrame {
+            info: KeyInfo::VERSION_2 | KeyInfo::PAIRWISE | KeyInfo::ACK,
+            key_len: 16,
+            replay: self.replay,
+            nonce: self.anonce,
+            mic: [0; 16],
+            data: Vec::new(),
+        })
+    }
+
+    /// Le message 1.
+    pub fn start(&mut self) -> Vec<u8> {
+        self.ptk = None;
+        self.complete = false;
+        self.retransmits = 0;
+        self.msg1()
+    }
+
+    /// Le message 1 répété (après un message 2 faux ou absent), ou `None`
+    /// une fois les répétitions épuisées.
+    pub fn retransmit(&mut self) -> Option<Vec<u8>> {
+        if self.retransmits >= MAX_RETRANSMITS {
+            return None;
+        }
+        self.retransmits = self.retransmits.saturating_add(1);
+        Some(self.msg1())
+    }
+
+    /// Une trame de la station ; rend la réponse s'il y en a une.
+    pub fn on_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        let (source, payload) = eapol_payload(frame)?;
+        if source != self.spa {
+            return None;
+        }
+        let key = KeyFrame::parse(payload).ok()?;
+        if key.replay != self.replay {
+            return None;
+        }
+        if key
+            .info
+            .is_exactly(KeyInfo::VERSION_2 | KeyInfo::PAIRWISE | KeyInfo::MIC)
+        {
+            self.on_msg2(&key)
+        } else if key
+            .info
+            .is_exactly(KeyInfo::VERSION_2 | KeyInfo::PAIRWISE | KeyInfo::MIC | KeyInfo::SECURE)
+        {
+            let ptk = self.ptk.as_ref()?;
+            self.complete = key.verify(ptk.kck());
+            None
+        } else {
+            None
+        }
+    }
+
+    fn on_msg2(&mut self, msg2: &KeyFrame) -> Option<Vec<u8>> {
+        let ptk = Ptk::derive(&self.pmk, self.aa, self.spa, &self.anonce, &msg2.nonce);
+        if !msg2.verify(ptk.kck()) {
+            return None;
+        }
+        if !Rsne::parse(&msg2.data).is_some_and(|rsne| rsne.supports_psk_ccmp()) {
+            return None;
+        }
+        let mut data = self
+            .options
+            .msg3_rsne
+            .clone()
+            .unwrap_or_else(|| RSNE_WPA2_PSK_CCMP.to_vec());
+        data.extend_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01, 0x01, 0x00]);
+        data.extend_from_slice(&self.gtk);
+        data.push(0xdd);
+        while !data.len().is_multiple_of(8) {
+            data.push(0);
+        }
+        let mut wrapped = alloc::vec![0; data.len().saturating_add(8)];
+        let wrapped = aes128_wrap(ptk.kek(), &data, &mut wrapped).ok()?.to_vec();
+        if !self.options.msg3_replay_same_as_msg1 {
+            self.replay = self.replay.saturating_add(1);
+        }
+        let mut msg3 = KeyFrame {
+            info: KeyInfo::VERSION_2
+                | KeyInfo::PAIRWISE
+                | KeyInfo::INSTALL
+                | KeyInfo::ACK
+                | KeyInfo::MIC
+                | KeyInfo::SECURE
+                | KeyInfo::ENCRYPTED,
+            key_len: 16,
+            replay: self.replay,
+            nonce: self.options.msg3_anonce.unwrap_or(self.anonce),
+            mic: [0; 16],
+            data: wrapped,
+        };
+        msg3.sign(ptk.kck());
+        if self.options.corrupt_msg3_mic
+            && let Some(first) = msg3.mic.first_mut()
+        {
+            *first ^= 1;
+        }
+        self.ptk = Some(ptk);
+        let bytes = self.frame(&msg3);
+        self.last_msg3 = Some(msg3);
+        Some(bytes)
+    }
+
+    /// Le message 3 répété (comme si le message 4 s'était perdu), avec un
+    /// compteur de rejeu neuf.
+    pub fn repeat_msg3(&mut self) -> Option<Vec<u8>> {
+        let mut msg3 = self.last_msg3.clone()?;
+        self.replay = self.replay.saturating_add(1);
+        msg3.replay = self.replay;
+        msg3.sign(self.ptk.as_ref()?.kck());
+        let bytes = self.frame(&msg3);
+        self.last_msg3 = Some(msg3);
+        Some(bytes)
+    }
+}
+
+/// Nonces prévisibles, pour les essais seulement.
+#[derive(Debug, Clone)]
+pub struct CounterNonces {
+    seed: u8,
+    counter: u8,
+}
+
+impl CounterNonces {
+    /// Des nonces tirés de `seed` et d'un compteur.
+    #[must_use]
+    pub fn new(seed: u8) -> Self {
+        Self { seed, counter: 0 }
+    }
+}
+
+impl NonceSource for CounterNonces {
+    fn fill(&mut self, out: &mut [u8; 32]) {
+        self.counter = self.counter.wrapping_add(1);
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = self.seed ^ self.counter ^ u8::try_from(i).unwrap_or(0);
+        }
+    }
+}

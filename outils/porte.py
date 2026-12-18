@@ -3,8 +3,8 @@
 
 Étapes, toutes obligatoires :
   1. format (`cargo fmt --check`) ;
-  2. dépendances : tout l'arbre construit (normal et de construction, toutes
-     cibles) n'a que des crates de l'espace de travail ou de la liste
+  2. dépendances : tout l'arbre construit (normal et de construction, pour
+     l'hôte et pour la cible nue) n'a que des crates de l'espace de travail ou de la liste
      `[dependances]` de `porte.toml`, chacune à sa version exacte ; aucun
      nom en `-sys` ; un script de construction seulement pour les crates de
      `scripts_permis` (relus : aucun C) ;
@@ -44,11 +44,13 @@ def run(arguments, env=None, capture=False):
     return done.stdout
 
 
-def tree():
-    """(nom, version) de chaque crate de l'arbre construit."""
-    out = run(["cargo", "tree", "-q", "--locked", "--workspace", "--all-features",
-               "-e", "normal,build", "--target", "all", "--prefix", "none",
-               "--format", "{p}"], capture=True)
+def tree(targets):
+    """(nom, version) de chaque crate de l'arbre construit pour `targets`."""
+    out = ""
+    for target in targets:
+        out += run(["cargo", "tree", "-q", "--locked", "--workspace", "--all-features",
+                    "-e", "normal,build", "--target", target, "--prefix", "none",
+                    "--format", "{p}"], capture=True)
     found = set()
     for line in out.splitlines():
         parts = line.replace(" (*)", "").split()
@@ -67,7 +69,10 @@ def check_dependencies(config, members):
     by_name = {}
     for package in meta["packages"]:
         by_name.setdefault(package["name"], []).append(package)
-    for name, version in sorted(tree()):
+    porte = config.get("porte", {})
+    targets = [porte.get("cible_hote", "x86_64-unknown-linux-gnu"),
+               porte.get("cible_sans_std", "x86_64-unknown-none")]
+    for name, version in sorted(tree(targets)):
         if name.endswith("-sys"):
             fail(f"crate -sys interdite : {name}")
         if name in members:

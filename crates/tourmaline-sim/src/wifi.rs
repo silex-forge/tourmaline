@@ -3,24 +3,31 @@
 //! Chaque point d'accès a son réseau local simulé ([`Lan`]) ; le pilote
 //! balaie (les points d'accès à portée), s'associe (en un appel de
 //! [`Wifi::association`] de délai), perd l'association quand le point
-//! d'accès sort de portée, et ne porte les données d'un réseau protégé
-//! qu'une fois l'authentification réussie.
+//! d'accès sort de portée.
 //!
-//! [`SimAuthenticator`] est un authentificateur de pure simulation : il
-//! compare la phrase donnée à celle du point d'accès, sans aucune trame. Il
-//! tient la place de l'authentificateur WPA2 réel pour les essais du
-//! gestionnaire seul.
+//! Un point d'accès WPA2 mène la vraie poignée de main à 4 messages
+//! ([`ApHandshake`]) par trames EAPOL : message 1 dès l'association,
+//! répété toutes les [`RETRANSMIT_POLLS`] lectures sans réponse valable,
+//! désassociation une fois les répétitions épuisées. Il ne porte les
+//! données qu'une fois le message 4 vérifié **et** les mêmes clés posées
+//! dans la carte (à défaut d'un vrai chiffrement CCMP).
 
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use tourmaline_link::{
-    Association, Bss, Instant, Link, LinkError, LinkKind, MAX_FRAME, MacAddress, Security, Wifi,
+    Association, Bss, Link, LinkError, LinkKind, MAX_FRAME, MacAddress, Security, Wifi,
 };
-use tourmaline_manager::{AuthStatus, Authenticator, Passphrase};
+use tourmaline_wpa::frame::eapol_payload;
 
+use crate::ap::{ApHandshake, ApOptions};
 use crate::lan::Lan;
+
+/// Lectures sans réponse valable avant que le point d'accès répète le
+/// message 1.
+pub const RETRANSMIT_POLLS: u8 = 5;
 
 /// Un point d'accès imaginaire.
 #[derive(Debug)]
@@ -31,6 +38,8 @@ pub struct AccessPoint {
     pub in_range: bool,
     /// Accepte les associations.
     pub accepts: bool,
+    /// Fautes de la poignée de main (essais d'attaques).
+    pub options: ApOptions,
     passphrase: Option<Vec<u8>>,
     lan: Lan,
 }
@@ -44,16 +53,10 @@ impl AccessPoint {
             bss,
             in_range: true,
             accepts: true,
+            options: ApOptions::default(),
             passphrase: passphrase.map(<[u8]>::to_vec),
             lan,
         }
-    }
-
-    /// La phrase secrète du point d'accès (pour l'authentificateur WPA2 du
-    /// faux point d'accès).
-    #[must_use]
-    pub fn passphrase(&self) -> Option<&[u8]> {
-        self.passphrase.as_deref()
     }
 }
 
@@ -71,7 +74,11 @@ struct Air {
     association: Association,
     target: Option<usize>,
     wait: u8,
-    authorized: bool,
+    handshake: Option<ApHandshake>,
+    eapol: VecDeque<Vec<u8>>,
+    silent_polls: u8,
+    installed: Option<([u8; 16], [u8; 16])>,
+    handshakes: u32,
 }
 
 impl Air {
@@ -83,9 +90,14 @@ impl Air {
     }
 
     fn carries_data(&mut self) -> bool {
-        let authorized = self.authorized;
+        let keys_agree = match (&self.handshake, self.installed) {
+            (Some(hs), Some((tk, gtk))) => {
+                hs.is_complete() && hs.tk() == Some(tk) && hs.gtk() == gtk
+            }
+            _ => false,
+        };
         self.current()
-            .is_some_and(|ap| ap.in_range && (ap.bss.security == Security::Open || authorized))
+            .is_some_and(|ap| ap.in_range && (ap.bss.security == Security::Open || keys_agree))
     }
 
     fn refresh(&mut self) -> Association {
@@ -96,20 +108,62 @@ impl Air {
             Association::Pending if self.wait > 0 => {
                 self.wait = self.wait.saturating_sub(1);
             }
-            Association::Pending => {
-                self.association = if reachable && accepts {
-                    Association::Associated
-                } else {
-                    Association::Failed
-                };
+            Association::Pending if reachable && accepts => {
+                self.association = Association::Associated;
+                self.begin_handshake();
             }
-            Association::Associated if !reachable => {
-                self.association = Association::Failed;
-                self.authorized = false;
-            }
+            Association::Pending => self.association = Association::Failed,
+            Association::Associated if !reachable => self.drop_association(),
             _ => {}
         }
         self.association
+    }
+
+    fn begin_handshake(&mut self) {
+        let mac = self.mac;
+        let Some(ap) = self.current() else {
+            return;
+        };
+        let Some(passphrase) = ap.passphrase.clone() else {
+            return;
+        };
+        let mut handshake = ApHandshake::new(
+            &passphrase,
+            &ap.bss.ssid,
+            ap.bss.bssid,
+            mac,
+            ap.options.clone(),
+        );
+        self.eapol.push_back(handshake.start());
+        self.handshake = Some(handshake);
+        self.silent_polls = 0;
+        self.handshakes = self.handshakes.saturating_add(1);
+    }
+
+    fn drop_association(&mut self) {
+        self.association = Association::Failed;
+        self.handshake = None;
+        self.installed = None;
+        self.eapol.clear();
+    }
+
+    /// Le point d'accès répète le message 1, ou abandonne.
+    fn tick_handshake(&mut self) {
+        let Some(handshake) = self.handshake.as_mut() else {
+            return;
+        };
+        if handshake.is_complete() || !self.eapol.is_empty() {
+            return;
+        }
+        self.silent_polls = self.silent_polls.saturating_add(1);
+        if self.silent_polls < RETRANSMIT_POLLS {
+            return;
+        }
+        self.silent_polls = 0;
+        match handshake.retransmit() {
+            Some(msg1) => self.eapol.push_back(msg1),
+            None => self.drop_association(),
+        }
     }
 }
 
@@ -136,7 +190,11 @@ impl SimWifi {
             association: Association::Idle,
             target: None,
             wait: 0,
-            authorized: false,
+            handshake: None,
+            eapol: VecDeque::new(),
+            silent_polls: 0,
+            installed: None,
+            handshakes: 0,
         }));
         (
             Self {
@@ -148,15 +206,6 @@ impl SimWifi {
 }
 
 impl WifiHandle {
-    /// L'authentificateur de simulation pour ces ondes.
-    #[must_use]
-    pub fn authenticator(&self) -> SimAuthenticator {
-        SimAuthenticator {
-            air: Rc::clone(&self.air),
-            verdict: None,
-        }
-    }
-
     /// Le point d'accès auquel la carte est associée.
     #[must_use]
     pub fn associated(&self) -> Option<MacAddress> {
@@ -165,6 +214,28 @@ impl WifiHandle {
             return None;
         }
         air.aps.get(air.target?).map(|ap| ap.bss.bssid)
+    }
+
+    /// Vrai si le point d'accès courant a vérifié le message 4.
+    #[must_use]
+    pub fn handshake_complete(&self) -> bool {
+        self.air
+            .borrow()
+            .handshake
+            .as_ref()
+            .is_some_and(ApHandshake::is_complete)
+    }
+
+    /// Poignées de main commencées par les points d'accès.
+    #[must_use]
+    pub fn handshakes(&self) -> u32 {
+        self.air.borrow().handshakes
+    }
+
+    /// Clés posées dans la carte (TK, GTK).
+    #[must_use]
+    pub fn installed_keys(&self) -> Option<([u8; 16], [u8; 16])> {
+        self.air.borrow().installed
     }
 
     /// Met le point d'accès `bssid` à portée ou hors de portée.
@@ -203,6 +274,15 @@ impl Link for SimWifi {
             return Err(LinkError::BadFrame);
         }
         let mut air = self.air.borrow_mut();
+        if eapol_payload(frame).is_some() && air.current().is_some() {
+            // Port non contrôlé : l'EAPOL passe avant les clés.
+            let reply = air.handshake.as_mut().and_then(|hs| hs.on_frame(frame));
+            if let Some(reply) = reply {
+                air.silent_polls = 0;
+                air.eapol.push_back(reply);
+            }
+            return Ok(());
+        }
         if !air.carries_data() {
             return Err(LinkError::Down);
         }
@@ -213,10 +293,13 @@ impl Link for SimWifi {
 
     fn receive(&mut self, buffer: &mut [u8]) -> Option<usize> {
         let mut air = self.air.borrow_mut();
-        if !air.carries_data() {
-            return None;
-        }
-        let frame = air.current()?.lan.pop()?;
+        air.current()?;
+        air.tick_handshake();
+        let frame = match air.eapol.pop_front() {
+            Some(frame) => frame,
+            None if air.carries_data() => air.current()?.lan.pop()?,
+            None => return None,
+        };
         buffer.get_mut(..frame.len())?.copy_from_slice(&frame);
         Some(frame.len())
     }
@@ -264,10 +347,10 @@ impl Wifi for SimWifi {
             .iter()
             .position(|ap| ap.bss.bssid == bss.bssid)
             .ok_or(LinkError::Rejected)?;
+        air.drop_association();
         air.target = Some(index);
         air.association = Association::Pending;
         air.wait = 1;
-        air.authorized = false;
         Ok(())
     }
 
@@ -277,42 +360,22 @@ impl Wifi for SimWifi {
 
     fn disassociate(&mut self) {
         let mut air = self.air.borrow_mut();
+        air.drop_association();
         air.association = Association::Idle;
         air.target = None;
-        air.authorized = false;
-    }
-}
-
-/// Authentificateur de simulation : compare la phrase à celle du point
-/// d'accès, sans trame.
-#[derive(Debug)]
-pub struct SimAuthenticator {
-    air: Rc<RefCell<Air>>,
-    verdict: Option<bool>,
-}
-
-impl Authenticator for SimAuthenticator {
-    fn begin(&mut self, _: Instant, _: MacAddress, bss: &Bss, passphrase: &Passphrase) {
-        let air = self.air.borrow();
-        self.verdict = air
-            .aps
-            .iter()
-            .find(|ap| ap.bss.bssid == bss.bssid)
-            .map(|ap| ap.passphrase() == Some(passphrase.expose()));
     }
 
-    fn step(&mut self, _: Instant, _: Option<&[u8]>, _: &mut dyn Link) -> AuthStatus {
-        match self.verdict {
-            Some(true) => {
-                self.air.borrow_mut().authorized = true;
-                AuthStatus::Authenticated
-            }
-            Some(false) => AuthStatus::Rejected,
-            None => AuthStatus::Failed,
-        }
-    }
-
-    fn abort(&mut self) {
-        self.verdict = None;
+    fn install_keys(
+        &mut self,
+        pairwise: &[u8],
+        group: &[u8],
+        _group_index: u8,
+    ) -> Result<(), LinkError> {
+        let tk = pairwise.try_into().map_err(|_| LinkError::Rejected)?;
+        let gtk = group.try_into().map_err(|_| LinkError::Rejected)?;
+        let mut air = self.air.borrow_mut();
+        air.current().ok_or(LinkError::Down)?;
+        air.installed = Some((tk, gtk));
+        Ok(())
     }
 }

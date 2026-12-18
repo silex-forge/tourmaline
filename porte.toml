@@ -3,8 +3,8 @@
 [porte]
 cible_sans_std = "x86_64-unknown-none"
 # Scripts de construction relus : smoltcp lit ses réglages de taille
-# (SMOLTCP_*), heapless sonde la cible par rustc ; aucun ne compile de C.
-scripts_permis = ["smoltcp", "heapless"]
+# (SMOLTCP_*), heapless et cpufeatures sondent rustc ; aucun ne compile de C.
+scripts_permis = ["smoltcp", "heapless", "cpufeatures"]
 
 # Les seules crates tierces permises dans l'arbre construit, à leur version
 # exacte. Raison et relecture de chacune : docs/dependances.md.
@@ -19,3 +19,21 @@ bitflags = "1.3.2"
 cfg-if = "1.0.5"
 onyx-crypto = "0.13.0"
 zeroize = "1.9.2"
+# Cryptographie (onyx-ajouts, proposition pour Onyx) : la famille RustCrypto
+# d'Onyx 0.13.0.
+sha1 = "0.11.0"
+hmac = "0.13.0"
+pbkdf2 = "0.13.0"
+aes = "0.9.4"
+aes-kw = "0.3.1"
+cipher = "0.5.2"
+crypto-common = "0.2.2"
+digest = "0.11.3"
+block-buffer = "0.12.2"
+hybrid-array = "0.4.16"
+inout = "0.2.6"
+typenum = "1.20.1"
+cmov = "0.5.4"
+ctutils = "0.4.9"
+cpubits = "0.1.1"
+cpufeatures = "0.3.2"

@@ -1,0 +1,21 @@
+[package]
+name = "tourmaline-wpa"
+description = "WPA2-Personnel côté client pour Tourmaline : clé maîtresse par PBKDF2-HMAC-SHA1, PTK et GTK, trames EAPOL-Key, poignée de main à 4 messages avec contrôle des MIC ; toute la cryptographie par Onyx (et sa proposition onyx-ajouts)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+onyx-ajouts.workspace = true
+onyx-crypto.workspace = true
+tourmaline-link.workspace = true
+tourmaline-manager.workspace = true
+
+[dev-dependencies]
+tourmaline-sim.workspace = true
+
+[lints]
+workspace = true

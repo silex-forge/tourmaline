@@ -1,5 +1,49 @@
 # Journal des versions de Tourmaline
 
+## 0.2.0 — 2026-12-18 · « WPA2-Personnel »
+
+- Nouvelle crate `tourmaline-wpa` : WPA2-Personnel côté client, CCMP
+  seulement. Clé maîtresse PBKDF2-HMAC-SHA1 (4 096 tours) ou clé brute de 64
+  chiffres hexadécimaux ; PRF-SHA1 ; PTK découpée en KCK, KEK et TK ; trames
+  EAPOL-Key lues sans jamais déborder et écrites, MIC HMAC-SHA1-128 vérifié à
+  temps constant ; élément RSN et données de clé (RSN, KDE de la GTK) lus
+  de même.
+- `Wpa2Supplicant`, branché au gestionnaire par `Authenticator` : message 1
+  → SNonce neuf, PTK, message 2 avec notre élément RSN ; message 3 accepté
+  seulement avec le même ANonce, un compteur de rejeu croissant et un MIC
+  valide (sinon ignoré, sans réponse) ; données désenveloppées par la KEK ;
+  élément RSN du point d'accès exigé CCMP + PSK (repli refusé, échec) ;
+  message 4 puis pose de la TK et de la GTK ; message 3 répété : message 4
+  répété sans reposer les clés (KRACK) ; quatrième message 1 d'une même
+  tentative : phrase déclarée refusée.
+- `tourmaline-link` : `Wifi::install_keys` et l'élément RSN annoncé
+  (`RSNE_WPA2_PSK_CCMP`, que le pilote met dans sa demande d'association) ;
+  `Security::Wpa2Personal` précisé : CCMP pour la paire et le groupe.
+- `onyx-ajouts/` : **proposition pour Onyx** (le dépôt onyx n'est pas
+  touché) — SHA-1, HMAC-SHA1 (étiquette tronquée vérifiée à temps
+  constant, 10 octets au moins), PBKDF2-HMAC-SHA1, AES-128 key wrap ;
+  enveloppes des crates RustCrypto de la famille d'Onyx 0.13.0 à versions
+  figées ; moteurs logiciels imposés sur la cible nue (`.cargo/config.toml`,
+  refus de construire sans eux).
+- Vecteurs : FIPS 180, RFC 2202, RFC 6070, RFC 3394, IEEE 802.11 annexe J.4
+  (trois clés partagées) et annexe J.3 (trois PRF) ; PTK comparée à un
+  calcul indépendant (Python, `hashlib`).
+- `tourmaline-sim` : le faux point d'accès mène la vraie poignée de main
+  (`ApHandshake`) par trames EAPOL, répète le message 1, abandonne après
+  quatre répétitions, ne porte les données qu'avec les mêmes clés posées
+  des deux côtés ; options d'attaquant (MIC forgé, autre ANonce, compteur
+  rejoué, élément RSN dégradé) ; l'authentificateur de simulation de la
+  0.1.0 disparaît, les scénarios Wi-Fi passent tous par le vrai supplicant.
+- Gestionnaire inchangé ; 87 essais (33 de plus), dont 11 de poignée de main
+  et 2 scénarios complets (clés posées avant toute donnée ; point d'accès
+  qui dégrade l'élément RSN abandonné sans perdre la phrase). Trois
+  mutants faits à la main dans le supplicant (MIC, ANonce, élément RSN non
+  contrôlés) sont tués.
+- Porte : arbre des dépendances examiné pour l'hôte et la cible nue (plus
+  pour toutes les cibles : `libc` n'y entre que pour d'autres
+  architectures) ; liste exacte étendue à la famille RustCrypto ;
+  `docs/dependances.md` à jour.
+
 ## 0.1.0 — 2026-12-18 · « Le cœur du gestionnaire de réseau »
 
 - Nouveau projet : la pierre réseau de Silex, en crates `no_std` + `alloc`,

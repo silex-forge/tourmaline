@@ -2,12 +2,13 @@
 
 La pierre réseau de Silex : le
 gestionnaire de réseau (interfaces Ethernet et Wi-Fi, profils de connexion,
-machine à états de connexion), la pile TCP/IP et, à venir, l'authentification
-WPA2 et le service du système.
+machine à états de connexion), l'authentification WPA2-Personnel, la pile
+TCP/IP et, à venir, le service du système.
 
-État : 0.1.0 — cœur du gestionnaire de réseau, testé sur l'hôte.
+État : 0.2.0 — gestionnaire de réseau et WPA2-Personnel côté client, testés
+sur l'hôte.
 
-## Ce que fait la 0.1.0
+## Ce que fait Tourmaline
 
 - **Interfaces** : un trait de pilote de lien (`Link`) qui déplace des trames
   Ethernet, et ce qu'une carte Wi-Fi offre en plus (`Wifi` : balayage,
@@ -29,6 +30,17 @@ WPA2 et le service du système.
   un magasin de secrets (`SecretStore`) — seulement une fois acceptée par le
   point d'accès. Le magasin d'aujourd'hui est volatil (mémoire seulement) ;
   Obsidienne le remplacera derrière le même trait.
+- **WPA2-Personnel** (0.2.0) : clé maîtresse par PBKDF2-HMAC-SHA1 (4 096
+  tours ; ou clé brute de 64 chiffres hexadécimaux), PTK par PRF-SHA1,
+  poignée de main à 4 messages EAPOL-Key : MIC vérifié à temps constant,
+  ANonce et compteur de rejeu contrôlés, données de clé désenveloppées par
+  AES key wrap, élément RSN du point d'accès exigé CCMP + PSK (jamais de
+  repli), GTK posée avec la TK ; un message 3 répété reçoit le message 4 de
+  nouveau sans que les clés soient reposées (KRACK). Phrase fausse : le
+  point d'accès répète le message 1, le quatrième la fait déclarer refusée.
+  Vecteurs officiels de l'IEEE 802.11 (annexe J.4 pour la clé, J.3 pour la
+  PRF). WPA3, TKIP et le renouvellement de la clé de groupe ne sont pas
+  pris en charge.
 - **DHCP et DNS** : la pile `smoltcp` (version figée) derrière le trait
   `IpLayer` : bail obtenu, renouvelé, retiré à l'expiration ; résolution de
   noms (A) vers les serveurs donnés par DHCP.
@@ -40,7 +52,9 @@ WPA2 et le service du système.
 | `tourmaline-link` | trait du pilote de lien (Ethernet, Wi-Fi), modèle du balayage, SSID, adresses, instants |
 | `tourmaline-manager` | profils, choix du réseau, machine à états, secrets, gestionnaire (`Manager`) |
 | `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS) |
-| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires ; jamais livré |
+| `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
+| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
+| `onyx-ajouts` | **proposition pour Onyx** : SHA-1, HMAC-SHA1, PBKDF2, AES key wrap, avec vecteurs ([onyx-ajouts/README.md](onyx-ajouts/README.md)) |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
 sans entrée-sortie : l'appelant donne l'instant à chaque `poll`.
@@ -48,7 +62,8 @@ sans entrée-sortie : l'appelant donne l'instant à chaque `poll`.
 ## Utilisation
 
 ```rust,ignore
-let mut manager = Manager::new(link, authenticator, Stack::new(mac, seed),
+let auth = Wpa2Supplicant::new(nonces); // nonces : entropie du noyau
+let mut manager = Manager::new(link, auth, Stack::new(mac, seed),
                                VolatileSecrets::default(), Timeouts::default());
 manager.add_profile(Profile::wifi(ssid, Security::Wpa2Personal));
 loop {
@@ -62,7 +77,9 @@ loop {
 ## Dépendances
 
 Rust pur, aucun C, aucune crate `-sys`. Tierces : `smoltcp` 0.14.0 et ses
-transitives, `onyx-crypto` (Onyx 0.13.0, sans fonctionnalité) et `zeroize`.
+transitives, `onyx-crypto` (Onyx 0.13.0, sans fonctionnalité), et pour
+`onyx-ajouts` la famille RustCrypto d'Onyx (`sha1`, `hmac`, `pbkdf2`, `aes`,
+`aes-kw`). Toute la cryptographie passe par Onyx ou par sa proposition.
 La porte refuse toute autre crate ; raisons et relecture dans
 [docs/dependances.md](docs/dependances.md).
 

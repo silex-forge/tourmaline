@@ -155,7 +155,8 @@ pub enum Security {
     Open,
     /// WEP : cassé, jamais pris en charge.
     Wep,
-    /// WPA2-Personnel (RSN, clé partagée, CCMP).
+    /// WPA2-Personnel (RSN, clé partagée, CCMP pour la paire et le groupe ;
+    /// un réseau qui garde TKIP pour le groupe n'est pas de ce type).
     Wpa2Personal,
     /// WPA3-Personnel (SAE) : pas encore pris en charge.
     Wpa3Personal,
@@ -276,4 +277,32 @@ pub trait Wifi {
 
     /// Quitte le point d'accès (et oublie les clés posées).
     fn disassociate(&mut self);
+
+    /// Pose les clés négociées par la poignée de main WPA2 : la clé
+    /// temporelle de la paire (`pairwise`, CCMP) et la clé de groupe
+    /// (`group`, d'indice `group_index`). Le lien porte ensuite des données
+    /// chiffrées.
+    ///
+    /// # Errors
+    /// [`LinkError::Rejected`] si la carte refuse les clés.
+    fn install_keys(
+        &mut self,
+        pairwise: &[u8],
+        group: &[u8],
+        group_index: u8,
+    ) -> Result<(), LinkError>;
 }
+
+/// L'élément RSN que Tourmaline annonce, pour WPA2-Personnel seulement :
+/// version 1, groupe CCMP, paire CCMP, authentification par clé partagée
+/// (PSK), aucune capacité. Le pilote le met dans sa demande d'association
+/// à un réseau [`Security::Wpa2Personal`] ; le supplicant le répète dans le
+/// message 2 de la poignée de main.
+pub const RSNE_WPA2_PSK_CCMP: [u8; 22] = [
+    0x30, 20, // élément 48, 20 octets
+    1, 0, // version 1
+    0x00, 0x0f, 0xac, 4, // groupe : CCMP
+    1, 0, 0x00, 0x0f, 0xac, 4, // une paire : CCMP
+    1, 0, 0x00, 0x0f, 0xac, 2, // une authentification : PSK
+    0, 0, // capacités
+];

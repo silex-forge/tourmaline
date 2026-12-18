@@ -4,17 +4,20 @@
 //! - [`SimEthernet`] : un câble qu'on branche et débranche ;
 //! - [`SimWifi`] : une carte Wi-Fi au milieu de points d'accès imaginaires
 //!   ([`AccessPoint`]) qu'on met à portée ou non ;
-//! - [`SimAuthenticator`] : l'authentificateur de simulation du
-//!   gestionnaire seul.
+//! - [`ApHandshake`] : le côté point d'accès de la poignée de main WPA2,
+//!   capable des fautes d'un attaquant ([`ApOptions`]) ;
+//! - [`CounterNonces`] : des nonces prévisibles, pour les essais seulement.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 
+mod ap;
 mod ethernet;
 mod lan;
 mod wifi;
 
+pub use ap::{ApHandshake, ApOptions, CounterNonces, MAX_RETRANSMITS};
 pub use ethernet::{EthernetHandle, SimEthernet};
 pub use lan::{Counters, Lan, LanConfig};
-pub use wifi::{AccessPoint, SimAuthenticator, SimWifi, WifiHandle};
+pub use wifi::{AccessPoint, RETRANSMIT_POLLS, SimWifi, WifiHandle};

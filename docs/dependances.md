@@ -15,7 +15,15 @@ l'arbre construit à la liste de `porte.toml` et échoue sur tout écart.
 | `bitflags` | 1.3.2 | `smoltcp` | drapeaux | — |
 | `cfg-if` | 1.0.5 | `smoltcp` | macros de configuration | — |
 | `onyx-crypto` | 0.13.0 (aaf71fd) | `tourmaline-manager` | `SecretBytes` : octets secrets effacés à la libération ; aucune fonctionnalité | projet de Silex |
-| `zeroize` | 1.9.2 | `onyx-crypto` | effacement | relu par Onyx |
+| `zeroize` | 1.9.2 | `onyx-crypto`, `onyx-ajouts` | effacement | relu par Onyx |
+| `sha1` | 0.11.0 | `onyx-ajouts` | SHA-1 (WPA2 l'impose) | moteur logiciel imposé sur la cible nue |
+| `hmac` | 0.13.0 | `onyx-ajouts`, `pbkdf2` | HMAC-SHA1 ; déjà dans Onyx (par `hkdf`) | aucun `unsafe` |
+| `pbkdf2` | 0.13.0 | `onyx-ajouts` | PBKDF2-HMAC-SHA1 | aucun `unsafe` |
+| `aes` | 0.9.4 | `onyx-ajouts`, `aes-kw` | AES-128 pour le key wrap | moteur « fixslice » à temps constant imposé sur la cible nue |
+| `aes-kw` | 0.3.1 | `onyx-ajouts` | AES key wrap (RFC 3394) | `#![forbid(unsafe_code)]` |
+| `cipher`, `crypto-common`, `digest`, `block-buffer`, `hybrid-array`, `inout`, `typenum` | 0.5.2, 0.2.2, 0.11.3, 0.12.2, 0.4.16, 0.2.6, 1.20.1 | RustCrypto | traits et tableaux de la famille | les mêmes qu'Onyx ; `unsafe` borné dans `hybrid-array` et `inout` (conversions de tableaux) |
+| `cmov`, `ctutils` | 0.5.4, 0.4.9 | `hmac` (vérification) | sélection et comparaison à temps constant | `unsafe` : assembleur `cmov` sur x86_64, voulu pour le temps constant |
+| `cpubits`, `cpufeatures` | 0.1.1, 0.3.2 | `aes`, `sha1` | taille des mots, détection du processeur (inutilisée sur la cible nue, moteurs logiciels imposés) | script de `cpufeatures` : interroge `rustc`, aucun C |
 
 ## Limites connues
 

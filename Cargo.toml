@@ -9,10 +9,12 @@ members = [
     "crates/tourmaline-manager",
     "crates/tourmaline-sim",
     "crates/tourmaline-stack",
+    "crates/tourmaline-wpa",
+    "onyx-ajouts",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -24,6 +26,8 @@ tourmaline-link = { path = "crates/tourmaline-link" }
 tourmaline-manager = { path = "crates/tourmaline-manager" }
 tourmaline-sim = { path = "crates/tourmaline-sim" }
 tourmaline-stack = { path = "crates/tourmaline-stack" }
+onyx-ajouts = { path = "onyx-ajouts" }
+tourmaline-wpa = { path = "crates/tourmaline-wpa" }
 # Les octets secrets (phrases secrètes) : le type effacé à la libération
 # d'Onyx, la seule couche cryptographique de Silex, à la révision de
 # sa version 0.13.0, sans aucune fonctionnalité.
@@ -46,6 +50,8 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "deny"
+# Moteurs logiciels imposés sur la cible nue (onyx-ajouts, .cargo/config.toml).
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(aes_backend, values("soft"))', 'cfg(sha1_backend, values("soft"))'] }
 
 [workspace.lints.clippy]
 arithmetic_side_effects = "deny"
