@@ -1,0 +1,17 @@
+[package]
+name = "tourmaline-stack"
+description = "Couche IP de Tourmaline : la pile TCP/IP smoltcp enveloppée derrière le trait IpLayer du gestionnaire — client DHCPv4, résolveur DNS, trames échangées par un pilote de lien"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+smoltcp.workspace = true
+tourmaline-link.workspace = true
+tourmaline-manager.workspace = true
+
+[lints]
+workspace = true

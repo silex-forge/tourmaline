@@ -1,0 +1,21 @@
+# Réglages de la porte de qualité de Tourmaline (outils/porte.py).
+
+[porte]
+cible_sans_std = "x86_64-unknown-none"
+# Scripts de construction relus : smoltcp lit ses réglages de taille
+# (SMOLTCP_*), heapless sonde la cible par rustc ; aucun ne compile de C.
+scripts_permis = ["smoltcp", "heapless"]
+
+# Les seules crates tierces permises dans l'arbre construit, à leur version
+# exacte. Raison et relecture de chacune : docs/dependances.md.
+[dependances]
+smoltcp = "0.14.0"
+managed = "0.8.0"
+heapless = "0.9.4"
+hash32 = "0.3.1"
+stable_deref_trait = "1.2.1"
+byteorder = "1.5.1"
+bitflags = "1.3.2"
+cfg-if = "1.0.5"
+onyx-crypto = "0.13.0"
+zeroize = "1.9.2"

@@ -1,0 +1,12 @@
+[package]
+name = "tourmaline-link"
+description = "Couche de lien de Tourmaline : le trait d'un pilote de lien, Ethernet ou Wi-Fi (trames, balayage, association), adresses matérielles, SSID, modèle de balayage, instants"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

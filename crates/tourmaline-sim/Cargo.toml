@@ -1,0 +1,21 @@
+[package]
+name = "tourmaline-sim"
+description = "Monde simulé des essais de Tourmaline : un réseau local (ARP, DHCP, DNS), un faux câble Ethernet, un faux pilote Wi-Fi à points d'accès imaginaires et son authentificateur ; jamais livré dans Silex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+heapless = { version = "=0.9.4", default-features = false }
+smoltcp.workspace = true
+tourmaline-link.workspace = true
+tourmaline-manager.workspace = true
+
+[dev-dependencies]
+tourmaline-stack.workspace = true
+
+[lints]
+workspace = true

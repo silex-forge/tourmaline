@@ -1,0 +1,40 @@
+# Intégration continue de Tourmaline : la même porte qu'en local.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Porte (format, dépendances, clippy, no_std, essais, documentation)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # Sans argument, rustup installe la chaîne de rust-toolchain.toml
+      # (1.96.0, rustfmt, clippy, cible x86_64-unknown-none).
+      - name: Chaîne de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: check-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - name: ./check.sh
+        env:
+          CARGO_BUILD_JOBS: "4"
+          RUST_TEST_THREADS: "4"
+        run: ./check.sh

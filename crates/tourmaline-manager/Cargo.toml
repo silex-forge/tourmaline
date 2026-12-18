@@ -1,0 +1,19 @@
+[package]
+name = "tourmaline-manager"
+description = "Gestionnaire de réseau de Tourmaline, sans entrée-sortie : profils de connexion, choix du réseau connu le plus fort, machine à états de connexion (association, authentification, adresse) avec reprise, phrases secrètes jamais écrites en clair"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+onyx-crypto.workspace = true
+tourmaline-link.workspace = true
+
+[dev-dependencies]
+
+
+[lints]
+workspace = true

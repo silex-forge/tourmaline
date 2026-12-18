@@ -1,0 +1,8 @@
+# Chaîne stable de Tourmaline (fmt, clippy, essais), la même que les projets
+# frères.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
+# Cible sans `std` : la porte y construit chaque crate de logique seule.
+targets = ["x86_64-unknown-none"]
+profile = "minimal"

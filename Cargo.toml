@@ -1,0 +1,65 @@
+# Tourmaline : la pierre réseau de Silex — gestionnaire de réseau (interfaces,
+# profils, machine à états de connexion, Wi-Fi), pile TCP/IP par smoltcp.
+# Crates de logique `no_std` + `alloc`, sans `unsafe`, sans entrée-sortie,
+# testées sur l'hôte.
+[workspace]
+resolver = "3"
+members = [
+    "crates/tourmaline-link",
+    "crates/tourmaline-manager",
+    "crates/tourmaline-sim",
+    "crates/tourmaline-stack",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/silex-forge/tourmaline"
+rust-version = "1.96"
+publish = false
+
+[workspace.dependencies]
+tourmaline-link = { path = "crates/tourmaline-link" }
+tourmaline-manager = { path = "crates/tourmaline-manager" }
+tourmaline-sim = { path = "crates/tourmaline-sim" }
+tourmaline-stack = { path = "crates/tourmaline-stack" }
+# Les octets secrets (phrases secrètes) : le type effacé à la libération
+# d'Onyx, la seule couche cryptographique de Silex, à la révision de
+# sa version 0.13.0, sans aucune fonctionnalité.
+onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "aaf71fd109be5e28343550d89aea143a65512af6", default-features = false }
+# La pile TCP/IP (décision du propriétaire) : version figée exactement,
+# seulement ce qui sert (Ethernet, IPv4, DHCPv4, DNS, TCP, UDP), sans `std`
+# ni `log`. Transitives listées dans docs/dependances.md.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
+    "alloc",
+    "medium-ethernet",
+    "proto-ipv4",
+    "socket-dhcpv4",
+    "socket-dns",
+    "socket-tcp",
+    "socket-udp",
+] }
+
+# `unsafe_code` est refusé partout ; chaque crate le verrouille en plus par
+# `#![forbid(unsafe_code)]` dans sa source.
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+
+# Les essais gardent les vérifications de débordement.
+[profile.test]
+overflow-checks = true
+
+[profile.release]
+overflow-checks = true

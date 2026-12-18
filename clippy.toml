@@ -1,0 +1,6 @@
+# Les tests peuvent paniquer : c'est leur façon d'échouer. Le code des
+# bibliothèques, lui, ne le peut pas (lints refusés dans Cargo.toml).
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
