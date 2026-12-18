@@ -10,7 +10,9 @@
 )]
 
 use tourmaline_link::{MacAddress, RSNE_WPA2_PSK_CCMP};
-use tourmaline_wpa::frame::{FrameError, KeyFrame, KeyInfo, eapol_payload, ethernet_frame};
+use tourmaline_wpa::frame::{
+    FrameError, KeyFrame, KeyInfo, eapol_payload, ethernet_frame, sign_raw, verify_raw,
+};
 use tourmaline_wpa::kde::{KeyData, parse_key_data};
 use tourmaline_wpa::rsn::Rsne;
 
@@ -45,6 +47,26 @@ fn the_mic_covers_the_frame_with_its_mic_zeroed() {
     let mut tampered = frame.clone();
     tampered.replay += 1;
     assert!(!tampered.verify(&kck));
+}
+
+#[test]
+fn the_mic_of_a_received_frame_covers_its_bytes_as_they_came() {
+    // Version EAPOL 2 et RSC non nul, comme un vrai point d'accès.
+    let mut raw = sample().to_bytes();
+    raw[0] = 2;
+    raw[65] = 0x2a;
+    let kck = [7; 16];
+    sign_raw(&mut raw, &kck);
+    assert!(verify_raw(&raw, &kck));
+    // Relue puis récrite, la trame perd ces octets : son MIC ne tient plus.
+    assert!(!KeyFrame::parse(&raw).unwrap().verify(&kck));
+    // Un octet du RSC changé, ou une autre clé : refusé.
+    let mut changed = raw.clone();
+    changed[66] ^= 1;
+    assert!(!verify_raw(&changed, &kck));
+    assert!(!verify_raw(&raw, &[8; 16]));
+    // Trop courte : refusée sans panique.
+    assert!(!verify_raw(&raw[..40], &kck));
 }
 
 #[test]

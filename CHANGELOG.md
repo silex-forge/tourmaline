@@ -1,5 +1,25 @@
 # Journal des versions de Tourmaline
 
+## 0.4.0 — 2026-12-18 · « Le MIC tel qu'il arrive »
+
+- **Correctif de WPA2-Personnel** : le message 3 de la poignée de main
+  était relu puis récrit avant la vérification de son MIC, ce qui forçait
+  la version EAPOL à 1 et mettait à zéro le compteur de séquence de la GTK
+  (RSC). Un vrai point d'accès envoie la version 2 et un RSC non nul,
+  couverts par le MIC : le message 3 était refusé et la poignée de main
+  finissait en délai dépassé (raison 15). Le MIC est désormais vérifié sur
+  les octets reçus, MIC mis à zéro, jusqu'à la longueur annoncée par
+  l'en-tête EAPOL (le remplissage Ethernet n'en fait pas partie) :
+  `tourmaline_wpa::frame::verify_raw`, et `sign_raw` pour signer de même.
+- Le simulateur partageait le code qui récrit la trame et ne pouvait pas
+  voir le défaut : son point d'accès sait maintenant envoyer le message 3
+  d'un vrai point d'accès (`ApOptions::real_world_msg3` : version EAPOL 2,
+  RSC non nul, MIC calculé sur ces octets). Essais : la trame reçue et son
+  MIC (`tourmaline-wpa`), la poignée de main complète avec ce message 3, et
+  dans `tourmaline-sim` la connexion entière par le gestionnaire et le faux
+  pilote Wi-Fi — clés posées avant toute donnée, bail obtenu ; ce dernier
+  essai échoue avec le supplicant de la 0.3.0.
+
 ## 0.3.0 — 2026-12-18 · « Sous Silex »
 
 - `tourmaline-stack` : client TCP — `tcp_connect` (adresse et port ; port

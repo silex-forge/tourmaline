@@ -146,6 +146,27 @@ fn the_handshake_completes_and_installs_the_access_point_keys() {
 }
 
 #[test]
+fn a_real_world_message_3_with_eapol_version_2_and_a_group_counter_completes() {
+    // Un vrai point d'accès (hostapd) envoie ses trames EAPOL en version 2
+    // et pose le compteur de la GTK (RSC) dans le message 3 : le MIC couvre
+    // ces octets tels qu'ils sont arrivés.
+    let options = ApOptions {
+        real_world_msg3: true,
+        ..ApOptions::default()
+    };
+    let mut p = pair(b"cle-de-maison", b"cle-de-maison", options);
+    let msg1 = p.ap.start();
+    assert_eq!(p.feed(&msg1), AuthStatus::Pending);
+    let msg3 = p.reply().expect("message 3");
+    assert_eq!(p.feed(&msg3), AuthStatus::Authenticated);
+    assert!(p.reply().is_none());
+    assert!(
+        p.ap.is_complete(),
+        "le point d'accès a vérifié le message 4"
+    );
+}
+
+#[test]
 fn our_message_2_carries_our_rsne_and_a_fresh_nonce() {
     let mut p = pair(b"cle-de-maison", b"cle-de-maison", ApOptions::default());
     p.start();

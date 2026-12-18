@@ -9,7 +9,7 @@ use onyx_ajouts::aes128_wrap;
 use tourmaline_link::{MacAddress, RSNE_WPA2_PSK_CCMP, Ssid};
 use tourmaline_manager::Passphrase;
 use tourmaline_wpa::NonceSource;
-use tourmaline_wpa::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame};
+use tourmaline_wpa::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame, sign_raw};
 use tourmaline_wpa::keys::{Pmk, Ptk};
 use tourmaline_wpa::rsn::Rsne;
 
@@ -27,6 +27,9 @@ pub struct ApOptions {
     pub msg3_replay_same_as_msg1: bool,
     /// Un autre élément RSN dans le message 3 (repli forcé).
     pub msg3_rsne: Option<Vec<u8>>,
+    /// Le message 3 d'un vrai point d'accès : version EAPOL 2 et compteur
+    /// de séquence de la GTK (RSC) non nul, couverts par le MIC.
+    pub real_world_msg3: bool,
 }
 
 /// Le côté point d'accès d'une poignée de main.
@@ -207,8 +210,18 @@ impl ApHandshake {
         {
             *first ^= 1;
         }
+        let mut bytes = self.frame(&msg3);
+        if self.options.real_world_msg3 {
+            // Après l'en-tête Ethernet : version EAPOL, puis le RSC à
+            // l'octet 61 du corps (4 octets d'en-tête EAPOL).
+            let eapol = bytes.get_mut(14..)?;
+            *eapol.first_mut()? = 2;
+            eapol
+                .get_mut(65..73)?
+                .copy_from_slice(&[0x2a, 0x01, 0, 0, 0, 0, 0, 0]);
+            sign_raw(eapol, ptk.kck());
+        }
         self.ptk = Some(ptk);
-        let bytes = self.frame(&msg3);
         self.last_msg3 = Some(msg3);
         Some(bytes)
     }

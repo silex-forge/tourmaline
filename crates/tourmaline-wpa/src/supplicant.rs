@@ -19,7 +19,7 @@ use onyx_crypto::secret::SecretBytes;
 use tourmaline_link::{Bss, Instant, Link, MacAddress, RSNE_WPA2_PSK_CCMP};
 use tourmaline_manager::{AuthStatus, Authenticator, Passphrase};
 
-use crate::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame};
+use crate::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame, verify_raw};
 use crate::kde::parse_key_data;
 use crate::keys::{Pmk, Ptk};
 use crate::rsn::Rsne;
@@ -80,8 +80,9 @@ impl Handshake {
         let _ = link.transmit(&bytes);
     }
 
-    /// Le message 3 `frame` est-il authentique et de cette poignée ?
-    fn accepts_msg3(&self, frame: &KeyFrame) -> bool {
+    /// Le message 3 `frame`, arrivé sous la forme `raw`, est-il authentique
+    /// et de cette poignée ? Le MIC est vérifié sur les octets reçus.
+    fn accepts_msg3(&self, frame: &KeyFrame, raw: &[u8]) -> bool {
         frame.info.is_exactly(
             KeyInfo::VERSION_2
                 | KeyInfo::PAIRWISE
@@ -92,7 +93,10 @@ impl Handshake {
                 | KeyInfo::ENCRYPTED,
         ) && Some(frame.nonce) == self.anonce
             && self.fresh_replay(frame.replay)
-            && self.ptk.as_ref().is_some_and(|ptk| frame.verify(ptk.kck()))
+            && self
+                .ptk
+                .as_ref()
+                .is_some_and(|ptk| verify_raw(raw, ptk.kck()))
     }
 
     fn send_msg4(&self, replay: u64, link: &mut dyn Link) {
@@ -144,17 +148,17 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
         AuthStatus::Pending
     }
 
-    fn on_msg3(&mut self, frame: &KeyFrame, link: &mut dyn Link) -> AuthStatus {
+    fn on_msg3(&mut self, frame: &KeyFrame, raw: &[u8], link: &mut dyn Link) -> AuthStatus {
         let state = core::mem::replace(&mut self.state, State::Idle);
         let (status, state) = match state {
-            State::Running(mut hs) if hs.accepts_msg3(frame) => {
+            State::Running(mut hs) if hs.accepts_msg3(frame, raw) => {
                 hs.last_replay = Some(frame.replay);
                 match install(&hs, frame, link) {
                     Ok(()) => (AuthStatus::Authenticated, State::Done(hs)),
                     Err(()) => (AuthStatus::Failed, State::Running(hs)),
                 }
             }
-            State::Done(mut hs) if hs.accepts_msg3(frame) => {
+            State::Done(mut hs) if hs.accepts_msg3(frame, raw) => {
                 // Notre message 4 s'est perdu : on le répète, sans reposer
                 // les clés.
                 hs.last_replay = Some(frame.replay);
@@ -234,7 +238,7 @@ impl<N: NonceSource> Authenticator for Wpa2Supplicant<N> {
             }
             self.on_msg1(&frame, link)
         } else if frame.info.contains(KeyInfo::INSTALL) {
-            self.on_msg3(&frame, link)
+            self.on_msg3(&frame, payload, link)
         } else {
             idle
         }

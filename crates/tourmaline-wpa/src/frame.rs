@@ -212,6 +212,45 @@ impl KeyFrame {
     }
 }
 
+/// La trame EAPOL `eapol` telle qu'elle est arrivée (en-tête et corps,
+/// sans le remplissage qui suit), MIC mis à zéro : ce que le MIC couvre.
+/// Version EAPOL, IV, RSC et octets réservés y restent tels quels.
+fn unsigned_raw(eapol: &[u8]) -> Option<Vec<u8>> {
+    let body_len = usize::from(be16(eapol, 2).ok()?);
+    let mut bytes = eapol.get(..EAPOL_HEADER.checked_add(body_len)?)?.to_vec();
+    bytes.get_mut(MIC_AT..MIC_AT.checked_add(16)?)?.fill(0);
+    Some(bytes)
+}
+
+/// Calcule et pose le MIC de la trame EAPOL `eapol` sous `kck`, sur ses
+/// octets tels quels (rien n'est fait d'une trame trop courte).
+pub fn sign_raw(eapol: &mut [u8], kck: &[u8; 16]) {
+    let Some(unsigned) = unsigned_raw(eapol) else {
+        return;
+    };
+    let tag = hmac_sha1(kck, &[&unsigned]);
+    if let (Some(head), Some(mic)) = (
+        tag.first_chunk::<16>(),
+        eapol.get_mut(MIC_AT..MIC_AT.saturating_add(16)),
+    ) {
+        mic.copy_from_slice(head);
+    }
+}
+
+/// Vrai si le MIC de la trame EAPOL `eapol`, telle qu'elle est arrivée,
+/// est celui de `kck` (comparaison à temps constant). C'est ce que fait un
+/// point d'accès réel : version 2, RSC et IV non nuls sont couverts.
+#[must_use]
+pub fn verify_raw(eapol: &[u8], kck: &[u8; 16]) -> bool {
+    let (Some(unsigned), Some(mic)) = (
+        unsigned_raw(eapol),
+        eapol.get(MIC_AT..MIC_AT.saturating_add(16)),
+    ) else {
+        return false;
+    };
+    hmac_sha1_verify_truncated(kck, &[&unsigned], mic)
+}
+
 /// La trame Ethernet de `eapol`, de `src` à `dst`.
 #[must_use]
 pub fn ethernet_frame(dst: MacAddress, src: MacAddress, eapol: &[u8]) -> Vec<u8> {

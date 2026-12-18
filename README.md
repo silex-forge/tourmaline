@@ -6,8 +6,9 @@ machine à états de connexion), l'authentification WPA2-Personnel et la pile
 TCP/IP. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.3.0 — gestionnaire de réseau, WPA2-Personnel côté client et client
-TCP, testés sur l'hôte ; sous Silex, sous QEMU, adresse par DHCP, nom résolu
+État : 0.4.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+message 3 vérifié sur les octets reçus depuis la 0.4.0) et client TCP,
+testés sur l'hôte ; sous Silex, sous QEMU, adresse par DHCP, nom résolu
 et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 
 ## Ce que fait Tourmaline
@@ -35,6 +36,7 @@ et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 - **WPA2-Personnel** (0.2.0) : clé maîtresse par PBKDF2-HMAC-SHA1 (4 096
   tours ; ou clé brute de 64 chiffres hexadécimaux), PTK par PRF-SHA1,
   poignée de main à 4 messages EAPOL-Key : MIC vérifié à temps constant,
+  sur les octets tels qu'ils arrivent (version EAPOL et RSC compris),
   ANonce et compteur de rejeu contrôlés, données de clé désenveloppées par
   AES key wrap, élément RSN du point d'accès exigé CCMP + PSK (jamais de
   repli), GTK posée avec la TK ; un message 3 répété reçoit le message 4 de

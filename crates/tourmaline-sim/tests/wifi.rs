@@ -295,9 +295,8 @@ fn the_passphrase_never_appears_in_status_events_or_debug_output() {
     assert!(!shown.contains("cle-de-maison"), "{shown}");
 }
 
-#[test]
-fn wpa2_handshake_installs_the_access_point_keys_before_any_data() {
-    let (mut manager, handle) = manager(vec![ap(3, "Maison", -55, Some("cle-de-maison"))]);
+/// Le réseau « Maison » connu, en WPA2-Personnel, sa phrase gardée.
+fn knows_maison(manager: &mut WifiManager) {
     manager.add_profile(Profile::wifi(ssid("Maison"), Security::Wpa2Personal));
     manager
         .secrets_mut()
@@ -306,6 +305,12 @@ fn wpa2_handshake_installs_the_access_point_keys_before_any_data() {
             &Passphrase::new(b"cle-de-maison").unwrap(),
         )
         .unwrap();
+}
+
+/// La poignée de main avec `access_point`, jusqu'à l'adresse obtenue.
+fn joins_with_keys_before_any_data(access_point: AccessPoint) {
+    let (mut manager, handle) = manager(vec![access_point]);
+    knows_maison(&mut manager);
     run_until(&mut manager, 0, 5_000, |m| {
         m.status().phase == Phase::Addressing
     });
@@ -317,20 +322,30 @@ fn wpa2_handshake_installs_the_access_point_keys_before_any_data() {
 }
 
 #[test]
+fn wpa2_handshake_installs_the_access_point_keys_before_any_data() {
+    joins_with_keys_before_any_data(ap(3, "Maison", -55, Some("cle-de-maison")));
+}
+
+#[test]
+fn a_real_access_point_message_3_with_eapol_version_2_and_a_group_counter_is_accepted() {
+    // Un vrai point d'accès envoie ses trames EAPOL en version 2 et pose le
+    // compteur de la GTK (RSC) dans le message 3 ; le MIC couvre ces octets
+    // tels qu'ils arrivent. Avant Tourmaline 0.4.0, le message 3 était
+    // récrit (version 1, RSC nul) avant la vérification du MIC, refusé, et
+    // la poignée de main finissait en délai dépassé.
+    let mut real = ap(3, "Maison", -55, Some("cle-de-maison"));
+    real.options.real_world_msg3 = true;
+    joins_with_keys_before_any_data(real);
+}
+
+#[test]
 fn a_downgrading_access_point_is_given_up_without_data() {
     let mut rogue = ap(3, "Maison", -55, Some("cle-de-maison"));
     let mut tkip = tourmaline_link::RSNE_WPA2_PSK_CCMP.to_vec();
     tkip[13] = 2;
     rogue.options.msg3_rsne = Some(tkip);
     let (mut manager, handle) = manager(vec![rogue]);
-    manager.add_profile(Profile::wifi(ssid("Maison"), Security::Wpa2Personal));
-    manager
-        .secrets_mut()
-        .store(
-            &SecretId::wifi(&ssid("Maison")),
-            &Passphrase::new(b"cle-de-maison").unwrap(),
-        )
-        .unwrap();
+    knows_maison(&mut manager);
     run_until(&mut manager, 0, 60_000, |m| {
         events(m).contains(&Event::GaveUp {
             ssid: Some(ssid("Maison")),
