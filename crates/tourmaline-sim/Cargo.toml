@@ -9,8 +9,8 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+onyx-crypto = { workspace = true, features = ["legacy"] }
 heapless = { version = "=0.9.4", default-features = false }
-onyx-ajouts.workspace = true
 smoltcp.workspace = true
 tourmaline-link.workspace = true
 tourmaline-manager.workspace = true

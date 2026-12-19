@@ -203,21 +203,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ca88d725a0a943b096803bd34e73a4437208b6077654cc4ecb2947a5f91618d"
 
 [[package]]
-name = "onyx-ajouts"
-version = "0.4.0"
+name = "onyx-crypto"
+version = "0.14.0"
+source = "git+https://github.com/silex-forge/onyx?rev=1bd8812f6fa8443a457aabb1cda68a585243a7a1#1bd8812f6fa8443a457aabb1cda68a585243a7a1"
 dependencies = [
  "aes",
  "aes-kw",
  "hmac",
  "pbkdf2",
  "sha1",
-]
-
-[[package]]
-name = "onyx-crypto"
-version = "0.13.0"
-source = "git+https://github.com/silex-forge/onyx?rev=aaf71fd109be5e28343550d89aea143a65512af6#aaf71fd109be5e28343550d89aea143a65512af6"
-dependencies = [
  "zeroize",
 ]
 
@@ -313,11 +307,11 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-link"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "tourmaline-manager"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",
@@ -325,10 +319,10 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-sim"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "heapless",
- "onyx-ajouts",
+ "onyx-crypto",
  "smoltcp",
  "tourmaline-link",
  "tourmaline-manager",
@@ -338,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-stack"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "smoltcp",
  "tourmaline-link",
@@ -347,9 +341,8 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-wpa"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
- "onyx-ajouts",
  "onyx-crypto",
  "tourmaline-link",
  "tourmaline-manager",

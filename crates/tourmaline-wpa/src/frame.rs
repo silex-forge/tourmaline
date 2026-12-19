@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 use core::ops::{BitOr, BitOrAssign};
 
-use onyx_ajouts::{hmac_sha1, hmac_sha1_verify_truncated};
+use onyx_crypto::legacy::{self, Protocol};
 use tourmaline_link::MacAddress;
 
 /// Type Ethernet des trames EAPOL.
@@ -198,7 +198,7 @@ impl KeyFrame {
 
     /// Calcule et pose le MIC sous la clé de confirmation `kck`.
     pub fn sign(&mut self, kck: &[u8; 16]) {
-        let tag = hmac_sha1(kck, &[&self.unsigned_bytes()]);
+        let tag = legacy::hmac_sha1(Protocol::Wpa2, kck, &[&self.unsigned_bytes()]);
         if let Some(head) = tag.first_chunk::<16>() {
             self.mic = *head;
         }
@@ -208,7 +208,7 @@ impl KeyFrame {
     /// constant).
     #[must_use]
     pub fn verify(&self, kck: &[u8; 16]) -> bool {
-        hmac_sha1_verify_truncated(kck, &[&self.unsigned_bytes()], &self.mic)
+        legacy::hmac_sha1_verify(Protocol::Wpa2, kck, &[&self.unsigned_bytes()], &self.mic).is_ok()
     }
 }
 
@@ -228,7 +228,7 @@ pub fn sign_raw(eapol: &mut [u8], kck: &[u8; 16]) {
     let Some(unsigned) = unsigned_raw(eapol) else {
         return;
     };
-    let tag = hmac_sha1(kck, &[&unsigned]);
+    let tag = legacy::hmac_sha1(Protocol::Wpa2, kck, &[&unsigned]);
     if let (Some(head), Some(mic)) = (
         tag.first_chunk::<16>(),
         eapol.get_mut(MIC_AT..MIC_AT.saturating_add(16)),
@@ -248,7 +248,7 @@ pub fn verify_raw(eapol: &[u8], kck: &[u8; 16]) -> bool {
     ) else {
         return false;
     };
-    hmac_sha1_verify_truncated(kck, &[&unsigned], mic)
+    legacy::hmac_sha1_verify(Protocol::Wpa2, kck, &[&unsigned], mic).is_ok()
 }
 
 /// La trame Ethernet de `eapol`, de `src` à `dst`.

@@ -7,9 +7,9 @@
 //! - [`Wpa2Supplicant`] : la poignée de main à 4 messages, branchée au
 //!   gestionnaire par le trait `Authenticator`.
 //!
-//! Toute la cryptographie passe par Onyx : `onyx-crypto` pour les octets
-//! secrets, et `onyx-ajouts` — proposition pour Onyx, dans ce dépôt — pour
-//! SHA-1, HMAC-SHA1, PBKDF2 et AES key wrap.
+//! Toute la cryptographie passe par Onyx : `onyx-crypto`, ses octets
+//! secrets et sa famille `legacy` (HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key
+//! wrap), appelée pour le protocole `Protocol::Wpa2`.
 //!
 //! Hors de cette version : WPA3 (SAE), TKIP, la poignée de main de groupe
 //! (renouvellement de la GTK), la mise en cache des PMK.

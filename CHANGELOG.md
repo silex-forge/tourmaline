@@ -1,5 +1,21 @@
 # Journal des versions de Tourmaline
 
+## 0.5.0 — 2026-12-19 · « Toute la cryptographie dans Onyx »
+
+- SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1 et l'AES key wrap viennent de la
+  famille `legacy` d'Onyx 0.14.0 (`1bd8812`), appelée pour
+  `Protocol::Wpa2` ; seules `tourmaline-wpa` et `tourmaline-sim` demandent
+  cette fonctionnalité. La proposition `onyx-ajouts/`, migrée dans Onyx, est
+  supprimée avec ses vecteurs (Onyx rejoue les siens : FIPS 180, RFC 2202,
+  6070, 3394) : Tourmaline ne contient plus de code cryptographique.
+- Clé maîtresse rendue par Onyx dans une `Key32`, recopiée dans les octets
+  secrets de la `Pmk` ; KEK passée en `Key16` ; données de clé du message 3
+  désenveloppées dans des `SecretBytes` d'Onyx.
+- Inchangés et verts : les vecteurs de l'IEEE 802.11 (annexes J.3 et J.4),
+  la poignée de main complète, le message 3 réel (EAPOL version 2, RSC non
+  nul) et les cas hostiles. Liste des dépendances : mêmes crates, tirées
+  désormais par Onyx (`porte.toml`, `docs/dependances.md`).
+
 ## 0.4.0 — 2026-12-18 · « Le MIC tel qu'il arrive »
 
 - **Correctif de WPA2-Personnel** : le message 3 de la poignée de main

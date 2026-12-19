@@ -1,5 +1,6 @@
 # Sur la cible nue, les moteurs logiciels de SHA-1 et d'AES (à temps
 # constant, sans instructions vectorielles ni détection du processeur) :
-# onyx-ajouts refuse de se construire sans eux.
+# `onyx-crypto` avec `legacy` refuse de se construire sans eux (Cargo ne
+# transmet pas la configuration d'Onyx à ses clients).
 [target.x86_64-unknown-none]
 rustflags = ["--cfg", 'aes_backend="soft"', "--cfg", 'sha1_backend="soft"']

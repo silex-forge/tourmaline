@@ -14,8 +14,8 @@
 //! le message 2 (MIC faux) et répète le message 1. Au
 //! [`MSG1_BEFORE_REJECTED`]-ième message 1, la phrase est déclarée refusée.
 
-use onyx_ajouts::aes128_unwrap;
-use onyx_crypto::secret::SecretBytes;
+use onyx_crypto::Key16;
+use onyx_crypto::legacy::{self, Protocol};
 use tourmaline_link::{Bss, Instant, Link, MacAddress, RSNE_WPA2_PSK_CCMP};
 use tourmaline_manager::{AuthStatus, Authenticator, Passphrase};
 
@@ -177,9 +177,9 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
 /// pose les clés.
 fn install(hs: &Handshake, frame: &KeyFrame, link: &mut dyn Link) -> Result<(), ()> {
     let ptk = hs.ptk.as_ref().ok_or(())?;
-    let mut plain = SecretBytes::new(alloc::vec![0; frame.data.len()]);
-    let data = aes128_unwrap(ptk.kek(), &frame.data, plain.expose_mut()).map_err(|_| ())?;
-    let found = parse_key_data(data);
+    let kek = Key16::from_bytes(*ptk.kek());
+    let plain = legacy::aes128_unwrap(Protocol::Wpa2, &kek, &frame.data).map_err(|_| ())?;
+    let found = parse_key_data(plain.expose());
     let rsne = found.rsne.and_then(Rsne::parse).ok_or(())?;
     if !rsne.supports_psk_ccmp() {
         return Err(());

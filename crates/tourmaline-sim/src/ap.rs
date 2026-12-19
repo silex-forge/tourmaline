@@ -5,7 +5,8 @@
 
 use alloc::vec::Vec;
 
-use onyx_ajouts::aes128_wrap;
+use onyx_crypto::Key16;
+use onyx_crypto::legacy::{self, Protocol};
 use tourmaline_link::{MacAddress, RSNE_WPA2_PSK_CCMP, Ssid};
 use tourmaline_manager::Passphrase;
 use tourmaline_wpa::NonceSource;
@@ -185,8 +186,8 @@ impl ApHandshake {
         while !data.len().is_multiple_of(8) {
             data.push(0);
         }
-        let mut wrapped = alloc::vec![0; data.len().saturating_add(8)];
-        let wrapped = aes128_wrap(ptk.kek(), &data, &mut wrapped).ok()?.to_vec();
+        let kek = Key16::from_bytes(*ptk.kek());
+        let wrapped = legacy::aes128_wrap(Protocol::Wpa2, &kek, &data).ok()?;
         if !self.options.msg3_replay_same_as_msg1 {
             self.replay = self.replay.saturating_add(1);
         }

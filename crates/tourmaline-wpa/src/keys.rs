@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use onyx_ajouts::{SHA1_LEN, hmac_sha1, pbkdf2_hmac_sha1};
+use onyx_crypto::legacy::{self, Protocol, SHA1_LEN};
 use onyx_crypto::secret::SecretBytes;
 use tourmaline_link::{MacAddress, Ssid};
 use tourmaline_manager::Passphrase;
@@ -27,7 +27,13 @@ impl Pmk {
         let text = passphrase.expose();
         let mut key = SecretBytes::new(alloc::vec![0; 32]);
         if !decode_hex(text, key.expose_mut()) {
-            pbkdf2_hmac_sha1(text, ssid.as_bytes(), PSK_ROUNDS, key.expose_mut());
+            // Une phrase n'est jamais vide (`Passphrase::new`) et les tours
+            // sont fixés : Onyx ne refuse pas.
+            if let Ok(derived) =
+                legacy::pbkdf2_hmac_sha1(Protocol::Wpa2, text, ssid.as_bytes(), PSK_ROUNDS)
+            {
+                key.expose_mut().copy_from_slice(derived.expose());
+            }
         }
         Self(key)
     }
@@ -78,7 +84,7 @@ pub fn prf_sha1(key: &[u8], label: &[u8], data: &[&[u8]], out: &mut [u8]) {
         let mut parts: alloc::vec::Vec<&[u8]> = alloc::vec![label, &[0]];
         parts.extend_from_slice(data);
         parts.push(&counter);
-        let block = hmac_sha1(key, &parts);
+        let block = legacy::hmac_sha1(Protocol::Wpa2, key, &parts);
         chunk.copy_from_slice(block.get(..chunk.len()).unwrap_or(&[]));
     }
 }

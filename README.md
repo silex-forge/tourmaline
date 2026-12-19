@@ -6,8 +6,9 @@ machine à états de connexion), l'authentification WPA2-Personnel et la pile
 TCP/IP. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.4.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
-message 3 vérifié sur les octets reçus depuis la 0.4.0) et client TCP,
+État : 0.5.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
+dans la famille `legacy` d'Onyx 0.14.0 depuis la 0.5.0) et client TCP,
 testés sur l'hôte ; sous Silex, sous QEMU, adresse par DHCP, nom résolu
 et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 
@@ -68,7 +69,6 @@ et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 | `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS, client TCP) |
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
 | `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur d'écho TCP), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
-| `onyx-ajouts` | **proposition pour Onyx** : SHA-1, HMAC-SHA1, PBKDF2, AES key wrap, avec vecteurs ([onyx-ajouts/README.md](onyx-ajouts/README.md)) |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
 sans entrée-sortie : l'appelant donne l'instant à chaque `poll`.
@@ -91,9 +91,10 @@ loop {
 ## Dépendances
 
 Rust pur, aucun C, aucune crate `-sys`. Tierces : `smoltcp` 0.14.0 et ses
-transitives, `onyx-crypto` (Onyx 0.13.0, sans fonctionnalité), et pour
-`onyx-ajouts` la famille RustCrypto d'Onyx (`sha1`, `hmac`, `pbkdf2`, `aes`,
-`aes-kw`). Toute la cryptographie passe par Onyx ou par sa proposition.
+transitives, et `onyx-crypto` (Onyx 0.14.0), avec sa famille `legacy`
+pour WPA2 seulement (`sha1`, `hmac`, `pbkdf2`, `aes`, `aes-kw`, épinglées
+par Onyx). Tourmaline ne contient aucun code cryptographique : toute la
+cryptographie passe par Onyx.
 La porte refuse toute autre crate ; raisons et relecture dans
 [docs/dependances.md](docs/dependances.md).
 

@@ -10,11 +10,10 @@ members = [
     "crates/tourmaline-sim",
     "crates/tourmaline-stack",
     "crates/tourmaline-wpa",
-    "onyx-ajouts",
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -26,12 +25,12 @@ tourmaline-link = { path = "crates/tourmaline-link" }
 tourmaline-manager = { path = "crates/tourmaline-manager" }
 tourmaline-sim = { path = "crates/tourmaline-sim" }
 tourmaline-stack = { path = "crates/tourmaline-stack" }
-onyx-ajouts = { path = "onyx-ajouts" }
 tourmaline-wpa = { path = "crates/tourmaline-wpa" }
-# Les octets secrets (phrases secrètes) : le type effacé à la libération
-# d'Onyx, la seule couche cryptographique de Silex, à la révision de
-# sa version 0.13.0, sans aucune fonctionnalité.
-onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "aaf71fd109be5e28343550d89aea143a65512af6", default-features = false }
+# Onyx, la seule couche cryptographique de Silex, à la révision de sa
+# version 0.14.0 : les octets secrets effacés à la libération, et la famille
+# `legacy` (SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key wrap), que seules les
+# crates de WPA2 demandent.
+onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "1bd8812f6fa8443a457aabb1cda68a585243a7a1", default-features = false }
 # La pile TCP/IP (décision du propriétaire) : version figée exactement,
 # seulement ce qui sert (Ethernet, IPv4, DHCPv4, DNS, TCP, UDP), sans `std`
 # ni `log`. Transitives listées dans docs/dependances.md.
@@ -50,7 +49,7 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "deny"
-# Moteurs logiciels imposés sur la cible nue (onyx-ajouts, .cargo/config.toml).
+# Moteurs logiciels imposés sur la cible nue (`legacy` d'Onyx, .cargo/config.toml).
 unexpected_cfgs = { level = "deny", check-cfg = ['cfg(aes_backend, values("soft"))', 'cfg(sha1_backend, values("soft"))'] }
 
 [workspace.lints.clippy]
