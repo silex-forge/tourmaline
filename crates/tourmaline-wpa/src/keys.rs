@@ -9,6 +9,7 @@ use onyx_crypto::legacy::{self, Protocol, SHA1_LEN};
 use onyx_crypto::secret::SecretBytes;
 use tourmaline_link::{MacAddress, Ssid};
 use tourmaline_manager::Passphrase;
+use zeroize::Zeroize;
 
 /// Tours de PBKDF2 imposés par la norme.
 const PSK_ROUNDS: u32 = 4096;
@@ -84,8 +85,11 @@ pub fn prf_sha1(key: &[u8], label: &[u8], data: &[&[u8]], out: &mut [u8]) {
         let mut parts: alloc::vec::Vec<&[u8]> = alloc::vec![label, &[0]];
         parts.extend_from_slice(data);
         parts.push(&counter);
-        let block = legacy::hmac_sha1(Protocol::Wpa2, key, &parts);
+        // Le bloc rendu par Onyx est de la clé (PMK → PTK) : effacé dès
+        // qu'il est recopié dans les octets secrets de l'appelant.
+        let mut block = legacy::hmac_sha1(Protocol::Wpa2, key, &parts);
         chunk.copy_from_slice(block.get(..chunk.len()).unwrap_or(&[]));
+        block.zeroize();
     }
 }
 

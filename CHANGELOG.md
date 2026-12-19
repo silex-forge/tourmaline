@@ -1,5 +1,41 @@
 # Journal des versions de Tourmaline
 
+## 0.7.0 — 2026-12-19 · « Une alerte avant de fermer »
+
+- **Alerte TLS au refus d'un certificat** : le client 0.6.0 refusait un
+  certificat et fermait sans rien dire au serveur. `rustls` met pourtant
+  l'alerte fatale en file ; `TlsSession` la tire désormais après tout
+  échec (`certificate_expired`, `unknown_ca`, `bad_certificate`,
+  `decrypt_error`, `decode_error`, `record_overflow`… ; RFC 8446, § 6) et
+  `TlsStream` l'envoie avant de fermer la connexion TCP. Le serveur
+  d'essai garde l'alerte reçue : les cinq refus de certificat la vérifient
+  (rouges sur la 0.6.0).
+- **Lecteur lent protégé** : `TlsStream` lisait tout ce que la connexion
+  TCP offrait, quel que soit le texte clair non lu ; un serveur qui
+  inonde pouvait remplir la mémoire. Au-delà de `PLAIN_BACKLOG` (64 Kio),
+  la lecture s'arrête et la fenêtre TCP se ferme. Essai : 512 Kio servis à
+  un client qui ne lit rien pendant 10 s simulées, au plus 96 Kio gardés,
+  puis tout arrive (524 350 octets gardés sur la 0.6.0). Nouveau :
+  `TlsSession::pending`, `TlsStream::pending`.
+- **Octets hostiles** : en-têtes qui mentent et 500 suites tirées au
+  hasard ne font jamais paniquer la session, et finissent par une alerte
+  fatale. L'essai a trouvé une assertion de `rustls` (seconde alerte
+  fatale) que le premier jet de la correction déclenchait ; `rustls`
+  n'est rappelé que tant qu'il a de quoi envoyer.
+- **WPA2, compteur de rejeu** : le message 1, sans MIC, fixait le
+  compteur de rejeu ; un faux message 1 au compteur énorme (ANonce
+  entendu en clair) faisait ignorer le vrai message 3. Le compteur n'est
+  plus retenu qu'après un MIC vérifié (IEEE 802.11, 12.7.2), essai rouge
+  puis vert. L'ancien essai « message 3 au compteur du message 1 refusé »
+  contredisait cette règle : il vérifie maintenant qu'il est accepté.
+- **WPA2, effacement** : les blocs de la PRF-SHA1 (de la PTK) et la copie
+  de la KEK sur la pile sont effacés par `zeroize` (1.9.2, déjà tirée par
+  Onyx, désormais aussi par `tourmaline-wpa`).
+- **Onyx 0.16.1** (`d9b3149`) au lieu de 0.16.0 : seulement des essais
+  allégés sous Miri, rien de changé pour Tourmaline.
+- Revue de sécurité de `tourmaline-tls` et `tourmaline-wpa` :
+  `docs/audit/2026-12-19-tls-wpa.md` (défauts corrigés, limites connues).
+
 ## 0.6.0 — 2026-12-19 · « Un client TLS 1.3 »
 
 - Nouvelle crate `tourmaline-tls`, `no_std` + `alloc`, sans `unsafe` :

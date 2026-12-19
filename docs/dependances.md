@@ -14,8 +14,8 @@ l'arbre construit à la liste de `porte.toml` et échoue sur tout écart.
 | `byteorder` | 1.5.1 | `smoltcp` | lecture gros-boutiste | — |
 | `bitflags` | 1.3.2 | `smoltcp` | drapeaux | — |
 | `cfg-if` | 1.0.5 | `smoltcp` | macros de configuration | — |
-| `onyx-crypto` | 0.16.0 (266d414) | `tourmaline-manager`, `tourmaline-wpa`, `tourmaline-sim` | `SecretBytes` : octets secrets effacés à la libération ; famille `legacy` (SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key wrap) pour WPA2 seulement, demandée par `tourmaline-wpa` et `tourmaline-sim` | projet de Silex ; vecteurs publics rejoués par Onyx |
-| `zeroize` | 1.9.2 | `onyx-crypto` | effacement | relu par Onyx |
+| `onyx-crypto` | 0.16.1 (d9b3149) | `tourmaline-manager`, `tourmaline-wpa`, `tourmaline-sim` | `SecretBytes` : octets secrets effacés à la libération ; famille `legacy` (SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key wrap) pour WPA2 seulement, demandée par `tourmaline-wpa` et `tourmaline-sim` | projet de Silex ; vecteurs publics rejoués par Onyx |
+| `zeroize` | 1.9.2 | `onyx-crypto`, `tourmaline-wpa` | effacement (dans `tourmaline-wpa` : blocs de la PRF et copie de la KEK sur la pile) | relu par Onyx |
 | `sha1` | 0.11.0 | `onyx-crypto` (`legacy`) | SHA-1 (WPA2 l'impose) | moteur logiciel imposé sur la cible nue |
 | `hmac` | 0.13.0 | `onyx-crypto` (`legacy`), `pbkdf2` | HMAC-SHA1 | aucun `unsafe` |
 | `pbkdf2` | 0.13.0 | `onyx-crypto` (`legacy`) | PBKDF2-HMAC-SHA1 | aucun `unsafe` |
@@ -24,7 +24,7 @@ l'arbre construit à la liste de `porte.toml` et échoue sur tout écart.
 | `cipher`, `crypto-common`, `digest`, `block-buffer`, `hybrid-array`, `inout`, `typenum` | 0.5.2, 0.2.2, 0.11.3, 0.12.2, 0.4.16, 0.2.6, 1.20.1 | RustCrypto | traits et tableaux de la famille | les mêmes qu'Onyx ; `unsafe` borné dans `hybrid-array` et `inout` (conversions de tableaux) |
 | `cmov`, `ctutils` | 0.5.4, 0.4.9 | `hmac` (vérification) | sélection et comparaison à temps constant | `unsafe` : assembleur `cmov` sur x86_64, voulu pour le temps constant |
 | `cpubits`, `cpufeatures` | 0.1.1, 0.3.2 | `aes`, `sha1`, `sha2` | taille des mots, détection du processeur (inutilisée sur la cible nue, moteurs logiciels imposés) | script de `cpufeatures` : interroge `rustc`, aucun C |
-| `onyx-rustls` | 0.16.0 (266d414) | `tourmaline-tls` | fournisseur cryptographique de `rustls` fait d'Onyx seul : TLS 1.3, x25519, AES-GCM, ChaCha20-Poly1305, vérification ECDSA, Ed25519, RSA ; aucune clé privée | relu par Onyx (`docs/dependencies.md` d'Onyx) |
+| `onyx-rustls` | 0.16.1 (d9b3149) | `tourmaline-tls` | fournisseur cryptographique de `rustls` fait d'Onyx seul : TLS 1.3, x25519, AES-GCM, ChaCha20-Poly1305, vérification ECDSA, Ed25519, RSA ; aucune clé privée | relu par Onyx (`docs/dependencies.md` d'Onyx) |
 | `rustls` | 0.23.49 | `tourmaline-tls`, `onyx-rustls` | protocole TLS 1.3 (machine à états, enregistrements), sans fonctionnalité par défaut : ni `std`, ni TLS 1.2, ni fournisseur en C | relu par Onyx ; script : réglage de version, aucun C |
 | `rustls-pki-types`, `rustls-webpki`, `untrusted` | 1.16.0, 0.103.17, 0.9.0 | `rustls` | types des certificats, validation des chaînes X.509 (dates, noms, contraintes), lecture DER | relu par Onyx |
 | `webpki-roots` | 1.0.12 | `tourmaline-tls` | racines publiques (liste de Mozilla, par la CCADB), des données seules ; licence CDLA-Permissive-2.0 | aucun code exécuté hors des constantes |

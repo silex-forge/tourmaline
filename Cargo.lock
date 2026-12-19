@@ -500,8 +500,8 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "onyx-crypto"
-version = "0.16.0"
-source = "git+https://github.com/silex-forge/onyx?rev=266d4143381cb4f878b7ee2de6229f86d6eeb171#266d4143381cb4f878b7ee2de6229f86d6eeb171"
+version = "0.16.1"
+source = "git+https://github.com/silex-forge/onyx?rev=d9b3149419d8b4f5538bf767fc10aadee2c2ce52#d9b3149419d8b4f5538bf767fc10aadee2c2ce52"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -524,8 +524,8 @@ dependencies = [
 
 [[package]]
 name = "onyx-rustls"
-version = "0.16.0"
-source = "git+https://github.com/silex-forge/onyx?rev=266d4143381cb4f878b7ee2de6229f86d6eeb171#266d4143381cb4f878b7ee2de6229f86d6eeb171"
+version = "0.16.1"
+source = "git+https://github.com/silex-forge/onyx?rev=d9b3149419d8b4f5538bf767fc10aadee2c2ce52#d9b3149419d8b4f5538bf767fc10aadee2c2ce52"
 dependencies = [
  "onyx-crypto",
  "rustls",
@@ -934,11 +934,11 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-link"
-version = "0.6.0"
+version = "0.7.0"
 
 [[package]]
 name = "tourmaline-manager"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-sim"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "heapless",
  "onyx-crypto",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-stack"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "smoltcp",
  "tourmaline-link",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-tls"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ed25519-dalek",
  "onyx-crypto",
@@ -983,12 +983,13 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-wpa"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",
  "tourmaline-manager",
  "tourmaline-sim",
+ "zeroize",
 ]
 
 [[package]]

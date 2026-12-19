@@ -16,6 +16,14 @@ use rustls::{CertificateError, ClientConfig};
 const RECORD_ROOM: usize = 16 * 1024 + 256;
 /// Texte clair chiffré d'un coup, au plus : un enregistrement plein.
 const PLAIN_CHUNK: usize = 16 * 1024;
+/// Texte clair reçu et pas encore lu au-delà duquel [`crate::TlsStream`]
+/// cesse de lire la connexion TCP : la fenêtre TCP se ferme, le serveur
+/// attend. Sans cette borne, un serveur qui envoie sans fin remplirait la
+/// mémoire d'un lecteur lent.
+pub const PLAIN_BACKLOG: usize = 64 * 1024;
+/// Enregistrements tirés au plus de `rustls` après un échec : l'alerte
+/// fatale en est un ; la borne garde la boucle finie.
+const FLUSH_LIMIT: usize = 8;
 
 /// Pourquoi une session a échoué.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +139,14 @@ impl TlsSession {
         self.state
     }
 
-    /// Octets chiffrés reçus du serveur.
+    /// Octets de texte clair reçus, pas encore lus.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.plain_in.len()
+    }
+
+    /// Octets chiffrés reçus du serveur. À l'appelant de ne plus en donner
+    /// tant que [`Self::pending`] dépasse [`PLAIN_BACKLOG`].
     pub fn received(&mut self, tls: &[u8]) {
         if self.is_live() {
             self.incoming.extend_from_slice(tls);
@@ -182,8 +197,39 @@ impl TlsSession {
         matches!(self.state, TlsState::Handshaking | TlsState::Open)
     }
 
+    /// Échec : la session ne sert plus, mais l'alerte fatale que `rustls`
+    /// a mise en file (`bad_certificate`, `certificate_expired`,
+    /// `unknown_ca`… ; RFC 8446, § 6) part avant la fermeture.
     fn fail(&mut self, error: &rustls::Error) {
         self.state = TlsState::Failed(TlsError::from_rustls(error));
+        self.flush_alert();
+    }
+
+    /// Tire de `rustls` les enregistrements encore en file (l'alerte).
+    /// `rustls` n'est rappelé que tant qu'il a de quoi envoyer : il rend
+    /// alors sa file avant de lire quoi que ce soit, et ne désencadre plus
+    /// les octets reçus — qui, hostiles, lui feraient émettre une seconde
+    /// alerte fatale (assertion de `rustls` en construction de débogage).
+    /// Le tampon reçu est celui que `rustls` connaît déjà : son
+    /// désencadreur y compte ses positions.
+    fn flush_alert(&mut self) {
+        for _ in 0..FLUSH_LIMIT {
+            if !self.conn.wants_write() {
+                return;
+            }
+            let status = self.conn.process_tls_records(&mut self.incoming);
+            let discard = status.discard;
+            let encoded = match status.state {
+                Ok(ConnectionState::EncodeTlsData(mut encode)) => {
+                    write_record(&mut self.outgoing, |room| encode.encode(room)).is_ok()
+                }
+                _ => false,
+            };
+            self.incoming.drain(..discard.min(self.incoming.len()));
+            if !encoded {
+                return;
+            }
+        }
     }
 
     /// Mène la machine de `rustls` tant qu'elle avance.
@@ -196,13 +242,15 @@ impl TlsSession {
     fn step(&mut self) -> bool {
         let status = self.conn.process_tls_records(&mut self.incoming);
         let discard = status.discard;
+        // Un échec n'est traité qu'après l'abandon des octets consommés :
+        // `rustls` en a besoin pour rendre ensuite son alerte.
+        let mut failure = None;
         let progress = match status.state {
             Err(error) => {
-                self.state = TlsState::Failed(TlsError::from_rustls(&error));
+                failure = Some(error);
                 false
             }
             Ok(ConnectionState::ReadTraffic(mut traffic)) => {
-                let mut failure = None;
                 while let Some(record) = traffic.next_record() {
                     match record {
                         Ok(record) => self.plain_in.extend_from_slice(record.payload),
@@ -212,12 +260,7 @@ impl TlsSession {
                         }
                     }
                 }
-                if let Some(error) = failure {
-                    self.fail(&error);
-                    false
-                } else {
-                    true
-                }
+                failure.is_none()
             }
             Ok(ConnectionState::EncodeTlsData(mut encode)) => {
                 match write_record(&mut self.outgoing, |room| encode.encode(room)) {
@@ -271,6 +314,10 @@ impl TlsSession {
             Ok(_) => false,
         };
         self.incoming.drain(..discard.min(self.incoming.len()));
+        if let Some(error) = failure {
+            self.fail(&error);
+            return false;
+        }
         progress || discard > 0
     }
 }

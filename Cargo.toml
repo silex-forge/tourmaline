@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -29,11 +29,14 @@ tourmaline-stack = { path = "crates/tourmaline-stack" }
 tourmaline-tls = { path = "crates/tourmaline-tls" }
 tourmaline-wpa = { path = "crates/tourmaline-wpa" }
 # Onyx, la seule couche cryptographique de Silex, à la révision de sa
-# version 0.16.0 : les octets secrets effacés à la libération, la famille
+# version 0.16.1 : les octets secrets effacés à la libération, la famille
 # `legacy` (SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key wrap), que seules les
 # crates de WPA2 demandent, et `onyx-rustls`, le fournisseur de TLS 1.3.
-onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "266d4143381cb4f878b7ee2de6229f86d6eeb171", default-features = false }
-onyx-rustls = { git = "https://github.com/silex-forge/onyx", rev = "266d4143381cb4f878b7ee2de6229f86d6eeb171" }
+onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "d9b3149419d8b4f5538bf767fc10aadee2c2ce52", default-features = false }
+onyx-rustls = { git = "https://github.com/silex-forge/onyx", rev = "d9b3149419d8b4f5538bf767fc10aadee2c2ce52" }
+# Effacement des copies de clés de WPA2 sur la pile (la version qu'Onyx
+# tire déjà), sans fonctionnalité.
+zeroize = { version = "=1.9.2", default-features = false }
 # TLS 1.3 : la version qu'Onyx épingle, sans ses fonctionnalités par défaut
 # (ni `std`, ni TLS 1.2, ni fournisseur en C).
 rustls = { version = "=0.23.49", default-features = false }

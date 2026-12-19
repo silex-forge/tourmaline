@@ -33,7 +33,7 @@ use rustls::pki_types::UnixTime;
 use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, RootCertStore};
 
-pub use session::{TlsError, TlsSession, TlsState};
+pub use session::{PLAIN_BACKLOG, TlsError, TlsSession, TlsState};
 pub use stream::TlsStream;
 
 /// Une horloge en secondes depuis le 1er janvier 1970 (UTC), `None` si

@@ -227,7 +227,10 @@ fn a_message_3_with_another_anonce_is_ignored() {
 }
 
 #[test]
-fn a_replayed_message_3_is_ignored() {
+fn a_message_3_reusing_the_counter_of_message_1_is_accepted() {
+    // IEEE 802.11, 12.7.2 : le compteur de rejeu local n'est mis à jour
+    // qu'après un MIC vérifié, donc jamais par le message 1, qui n'en a
+    // pas. Le message 3 peut porter le compteur du message 1.
     let options = ApOptions {
         msg3_replay_same_as_msg1: true,
         ..ApOptions::default()
@@ -235,7 +238,26 @@ fn a_replayed_message_3_is_ignored() {
     let mut p = pair(b"cle-de-maison", b"cle-de-maison", options);
     p.start();
     let msg3 = p.reply().unwrap();
-    assert_eq!(p.feed(&msg3), AuthStatus::Pending);
+    assert_eq!(p.feed(&msg3), AuthStatus::Authenticated);
+    assert_eq!(p.link.installs, 1);
+}
+
+#[test]
+fn a_forged_message_1_with_a_huge_counter_does_not_block_the_real_message_3() {
+    // Le message 1 n'a pas de MIC : n'importe qui peut en envoyer un au
+    // nom du point d'accès, avec l'ANonce entendu en clair et un compteur
+    // énorme. Il ne doit pas faire refuser le vrai message 3.
+    let mut p = pair(b"cle-de-maison", b"cle-de-maison", ApOptions::default());
+    let msg1 = p.ap.start();
+    assert_eq!(p.feed(&msg1), AuthStatus::Pending);
+    let msg3 = p.reply().unwrap();
+    let mut forged = msg1.clone();
+    // Compteur de rejeu : octets 5 à 12 du descripteur, après les en-têtes
+    // Ethernet (14) et EAPOL (4).
+    forged[14 + 4 + 5..14 + 4 + 13].copy_from_slice(&(u64::MAX - 1).to_be_bytes());
+    assert_eq!(p.feed(&forged), AuthStatus::Pending);
+    assert_eq!(p.feed(&msg3), AuthStatus::Authenticated);
+    assert_eq!(p.link.installs, 1);
 }
 
 #[test]

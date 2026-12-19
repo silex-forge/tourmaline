@@ -7,7 +7,7 @@ use core::net::Ipv4Addr;
 use rustls::ClientConfig;
 use tourmaline_stack::{Stack, TcpId, TcpState};
 
-use crate::session::{TlsError, TlsSession, TlsState};
+use crate::session::{PLAIN_BACKLOG, TlsError, TlsSession, TlsState};
 
 /// Octets lus de la connexion TCP d'un coup.
 const READ_CHUNK: usize = 4 * 1024;
@@ -67,7 +67,10 @@ impl TlsStream {
             TcpState::Closing | TcpState::Closed => {}
         }
         let mut buffer = [0u8; READ_CHUNK];
-        loop {
+        // Pas plus de PLAIN_BACKLOG octets de texte clair en attente de
+        // lecture : au-delà, les octets restent dans la pile TCP, dont la
+        // fenêtre se ferme.
+        while self.session.pending() < PLAIN_BACKLOG {
             match stack.tcp_recv(self.tcp, &mut buffer) {
                 Ok(0) => break,
                 Ok(n) => self.session.received(buffer.get(..n).unwrap_or(&[])),
@@ -100,6 +103,12 @@ impl TlsStream {
     /// Écrit du texte clair, chiffré dès que la session est ouverte.
     pub fn write(&mut self, plain: &[u8]) {
         self.session.write(plain);
+    }
+
+    /// Octets de texte clair reçus, pas encore lus.
+    #[must_use]
+    pub fn pending(&self) -> usize {
+        self.session.pending()
     }
 
     /// Lit le texte clair reçu ; rend le nombre d'octets lus.

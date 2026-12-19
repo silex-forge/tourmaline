@@ -23,6 +23,7 @@ use crate::frame::{KeyFrame, KeyInfo, eapol_payload, ethernet_frame, verify_raw}
 use crate::kde::parse_key_data;
 use crate::keys::{Pmk, Ptk};
 use crate::rsn::Rsne;
+use zeroize::Zeroize;
 
 /// Messages 1 reçus pour une même tentative avant de déclarer la phrase
 /// secrète refusée.
@@ -43,6 +44,7 @@ struct Handshake {
     anonce: Option<[u8; 32]>,
     snonce: [u8; 32],
     ptk: Option<Ptk>,
+    /// Compteur de rejeu du dernier message au MIC vérifié.
     last_replay: Option<u64>,
     msg1_seen: u8,
 }
@@ -128,7 +130,10 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
         if hs.msg1_seen >= MSG1_BEFORE_REJECTED {
             return AuthStatus::Rejected;
         }
-        hs.last_replay = Some(frame.replay);
+        // Le compteur de rejeu n'est pas retenu : le message 1 n'a pas de
+        // MIC, un faux au compteur énorme ferait refuser le vrai message 3
+        // (IEEE 802.11, 12.7.2 : mise à jour après un MIC vérifié
+        // seulement).
         if hs.anonce != Some(frame.nonce) {
             hs.anonce = Some(frame.nonce);
             self.nonces.fill(&mut hs.snonce);
@@ -177,7 +182,9 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
 /// pose les clés.
 fn install(hs: &Handshake, frame: &KeyFrame, link: &mut dyn Link) -> Result<(), ()> {
     let ptk = hs.ptk.as_ref().ok_or(())?;
-    let kek = Key16::from_bytes(*ptk.kek());
+    let mut kek_bytes = *ptk.kek();
+    let kek = Key16::from_bytes(kek_bytes);
+    kek_bytes.zeroize();
     let plain = legacy::aes128_unwrap(Protocol::Wpa2, &kek, &frame.data).map_err(|_| ())?;
     let found = parse_key_data(plain.expose());
     let rsne = found.rsne.and_then(Rsne::parse).ok_or(())?;

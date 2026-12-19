@@ -12,6 +12,7 @@ publish.workspace = true
 onyx-crypto = { workspace = true, features = ["legacy"] }
 tourmaline-link.workspace = true
 tourmaline-manager.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tourmaline-sim.workspace = true

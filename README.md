@@ -6,11 +6,13 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.6.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.7.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
-d'Onyx 0.16.0), testés sur l'hôte ; sous Silex, sous QEMU, adresse par
+d'Onyx 0.16.1 ; alerte TLS envoyée à chaque refus depuis la 0.7.0), testés
+sur l'hôte ; revue de sécurité de TLS et WPA2 dans
+`docs/audit/2026-12-19-tls-wpa.md` ; sous Silex, sous QEMU, adresse par
 DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 (TLS n'est pas encore branché dans l'assemblage).
 
@@ -43,7 +45,9 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
   ANonce et compteur de rejeu contrôlés, données de clé désenveloppées par
   AES key wrap, élément RSN du point d'accès exigé CCMP + PSK (jamais de
   repli), GTK posée avec la TK ; un message 3 répété reçoit le message 4 de
-  nouveau sans que les clés soient reposées (KRACK). Phrase fausse : le
+  nouveau sans que les clés soient reposées (KRACK) ; le compteur de rejeu
+  n'est retenu qu'après un MIC vérifié (0.7.0 : un faux message 1 au
+  compteur énorme ne bloque plus le vrai message 3). Phrase fausse : le
   point d'accès répète le message 1, le quatrième la fait déclarer refusée.
   Vecteurs officiels de l'IEEE 802.11 (annexe J.4 pour la clé, J.3 pour la
   PRF). WPA3, TKIP et le renouvellement de la clé de groupe ne sont pas
@@ -69,7 +73,12 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
   choisi. `TlsSession` mène la session sur des tampons, `TlsStream` la
   porte sur une connexion TCP de `tourmaline-stack`. Un refus se lit :
   certificat expiré, autorité inconnue, mauvais nom, autre certificat
-  invalide, alerte, faute de protocole.
+  invalide, alerte, faute de protocole. Depuis la 0.7.0, un refus envoie au
+  serveur l'alerte fatale de la RFC 8446 (`certificate_expired`,
+  `unknown_ca`, `bad_certificate`, `decrypt_error`…) avant la fermeture, et
+  `TlsStream` cesse de lire la connexion TCP au-delà de `PLAIN_BACKLOG`
+  (64 Kio) de texte clair non lu : un serveur qui inonde un lecteur lent
+  est retenu par la fenêtre TCP.
 
 ## Crates
 
@@ -110,7 +119,7 @@ tls.write(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n");
 ## Dépendances
 
 Rust pur, aucun C, aucune crate `-sys`. Tierces : `smoltcp` 0.14.0 et ses
-transitives ; `onyx-crypto` (Onyx 0.16.0), avec sa famille `legacy`
+transitives ; `onyx-crypto` (Onyx 0.16.1), avec sa famille `legacy`
 pour WPA2 seulement (`sha1`, `hmac`, `pbkdf2`, `aes`, `aes-kw`, épinglées
 par Onyx) ; pour TLS, `onyx-rustls` (même révision), `rustls` =0.23.49
 sans fonctionnalité par défaut et l'arbre qu'Onyx a relu, et
