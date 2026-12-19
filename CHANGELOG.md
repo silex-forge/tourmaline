@@ -1,5 +1,41 @@
 # Journal des versions de Tourmaline
 
+## 0.6.0 — 2026-12-19 · « Un client TLS 1.3 »
+
+- Nouvelle crate `tourmaline-tls`, `no_std` + `alloc`, sans `unsafe` :
+  client TLS 1.3 de `rustls` =0.23.49 (sans fonctionnalité par défaut)
+  sur le fournisseur d'Onyx 0.16.0 (`onyx-rustls`, `266d414`) ; TLS 1.3
+  seulement, sans certificat client.
+  - `client_config(entropie, horloge, racines)` : l'entropie est un
+    `SharedEntropy` statique (sous Silex, le service `entropy`), l'heure
+    une `SecondsClock` (secondes depuis 1970, `None` : tout refusé) ;
+  - `public_roots()` : racines publiques de `webpki-roots` =1.0.12
+    (liste de Mozilla, des données seules) ;
+  - `TlsSession` : session sans entrée-sortie autour
+    d'`UnbufferedClientConnection` (octets reçus, octets à envoyer, texte
+    clair lu et écrit, `close_notify`) ;
+  - `TlsStream` : la session portée par une connexion TCP de
+    `tourmaline-stack`, menée à chaque tour ;
+  - `TlsError` dit pourquoi : certificat expiré, autorité inconnue,
+    mauvais nom, autre certificat invalide, alerte, protocole.
+- Simulateur : le serveur TCP de la passerelle prend un service
+  (`TcpService`, `Lan::with_tcp_service`) ; l'écho en est un (`Echo`).
+- Preuves dans le simulateur (`tourmaline-tls/tests/https.rs`) : bail DHCP,
+  nom résolu, TCP, TLS 1.3 et une requête HTTPS servie par un serveur
+  `rustls` sur le fournisseur d'Onyx ; page de 40 Kio sur plusieurs
+  enregistrements ; refusés : certificat expiré, autorité inconnue,
+  autorité imposteur du même nom (signature), mauvais nom, autorité
+  d'essai absente des racines publiques. Autorité, certificats et clé
+  Ed25519 sont tirés pendant l'essai, jamais écrits ni commités.
+- Onyx passe à la 0.16.0 (`266d414`) ; sur la cible nue,
+  `.cargo/config.toml` impose aussi les moteurs logiciels de Poly1305,
+  ChaCha20, POLYVAL, SHA-2 et le dorsal `serial` de Curve25519 (sans
+  SHA-2 logiciel, `sha2` choisit à l'exécution SHA-NI ou AVX2, que LLVM
+  refuse de compiler pour la cible nue sans optimisation).
+- `porte.toml` et `docs/dependances.md` : arbre de TLS relu par Onyx,
+  `webpki-roots`, scripts de construction permis (`rustls`,
+  `curve25519-dalek`, `num-traits`, `proc-macro2`, `quote`, sans C).
+
 ## 0.5.0 — 2026-12-19 · « Toute la cryptographie dans Onyx »
 
 - SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1 et l'AES key wrap viennent de la

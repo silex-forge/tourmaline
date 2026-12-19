@@ -1,6 +1,19 @@
-# Sur la cible nue, les moteurs logiciels de SHA-1 et d'AES (à temps
-# constant, sans instructions vectorielles ni détection du processeur) :
-# `onyx-crypto` avec `legacy` refuse de se construire sans eux (Cargo ne
-# transmet pas la configuration d'Onyx à ses clients).
+# Sur la cible nue, les moteurs logiciels de la cryptographie d'Onyx (à
+# temps constant, sans instructions vectorielles ni détection du
+# processeur) : `onyx-crypto` refuse de se construire sans eux (Cargo ne
+# transmet pas la configuration d'Onyx à ses clients). SHA-1 et AES :
+# `legacy` (WPA2) ; Poly1305, ChaCha20, POLYVAL (GHASH) et Curve25519 :
+# `tls` (TLS 1.3, par `onyx-rustls`) ; SHA-2 logiciel enfin : sans lui,
+# `sha2` choisit à l'exécution ses moteurs SHA-NI ou AVX2, que LLVM ne sait
+# pas compiler pour la cible nue sans optimisation (« Do not know how to
+# split the result of this operator »).
 [target.x86_64-unknown-none]
-rustflags = ["--cfg", 'aes_backend="soft"', "--cfg", 'sha1_backend="soft"']
+rustflags = [
+    "--cfg", 'aes_backend="soft"',
+    "--cfg", 'sha1_backend="soft"',
+    "--cfg", 'poly1305_backend="soft"',
+    "--cfg", 'chacha20_backend="soft"',
+    "--cfg", 'polyval_backend="soft"',
+    "--cfg", 'curve25519_dalek_backend="serial"',
+    "--cfg", 'sha2_backend="soft"',
+]

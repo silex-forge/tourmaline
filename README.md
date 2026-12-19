@@ -2,15 +2,17 @@
 
 La pierre réseau de Silex : le
 gestionnaire de réseau (interfaces Ethernet et Wi-Fi, profils de connexion,
-machine à états de connexion), l'authentification WPA2-Personnel et la pile
-TCP/IP. Le service du système, `reseau`, vit dans l'assemblage de Silex
+machine à états de connexion), l'authentification WPA2-Personnel, la pile
+TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.5.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.6.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
-dans la famille `legacy` d'Onyx 0.14.0 depuis la 0.5.0) et client TCP,
-testés sur l'hôte ; sous Silex, sous QEMU, adresse par DHCP, nom résolu
-et écho TCP vers l'hôte par la carte virtio-net de Quartz.
+dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
+0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
+d'Onyx 0.16.0), testés sur l'hôte ; sous Silex, sous QEMU, adresse par
+DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
+(TLS n'est pas encore branché dans l'assemblage).
 
 ## Ce que fait Tourmaline
 
@@ -59,6 +61,15 @@ et écho TCP vers l'hôte par la carte virtio-net de Quartz.
   `quartz-wire`, une fenêtre d'une page) ; scénario QEMU `reseau` : bail du
   DHCP de l'émulateur, `localhost` résolu par son DNS, écho TCP de 4 096
   octets vérifié par un serveur de l'hôte, avec et sans KVM.
+- **TLS 1.3** (0.6.0) : `tourmaline-tls`, client `rustls` 0.23.49 sans
+  entrée-sortie (`UnbufferedClientConnection`) sur le fournisseur
+  cryptographique d'Onyx (`onyx-rustls`) : TLS 1.3 seulement, sans
+  certificat client ; entropie (`SharedEntropy`) et heure (`SecondsClock`)
+  données par l'appelant ; racines publiques de `webpki-roots` ou magasin
+  choisi. `TlsSession` mène la session sur des tampons, `TlsStream` la
+  porte sur une connexion TCP de `tourmaline-stack`. Un refus se lit :
+  certificat expiré, autorité inconnue, mauvais nom, autre certificat
+  invalide, alerte, faute de protocole.
 
 ## Crates
 
@@ -68,7 +79,8 @@ et écho TCP vers l'hôte par la carte virtio-net de Quartz.
 | `tourmaline-manager` | profils, choix du réseau, machine à états, secrets, gestionnaire (`Manager`) |
 | `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS, client TCP) |
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
-| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur d'écho TCP), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
+| `tourmaline-tls` | client TLS 1.3 : `rustls` sans entrée-sortie sur le fournisseur d'Onyx, porté par le TCP de `tourmaline-stack` ; racines publiques |
+| `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur TCP de la passerelle — écho ou service branché, HTTPS dans les essais de TLS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
 sans entrée-sortie : l'appelant donne l'instant à chaque `poll`.
@@ -86,14 +98,24 @@ loop {
         // PhaseChanged, ScanCompleted, PassphraseRequired, Connected, GaveUp
     }
 }
+
+// TLS 1.3, une fois connecté :
+static ENTROPIE: Systeme = Systeme; // impl SharedEntropy (service entropy)
+let config = client_config(&ENTROPIE, Arc::new(SecondsClock(heure)), public_roots())?;
+let mut tls = TlsStream::connect(manager.ip_mut(), adresse, 443, config, "site.test")?;
+tls.write(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n");
+// à chaque tour : manager.poll(..) ; tls.poll(manager.ip_mut()) ; tls.read(..)
 ```
 
 ## Dépendances
 
 Rust pur, aucun C, aucune crate `-sys`. Tierces : `smoltcp` 0.14.0 et ses
-transitives, et `onyx-crypto` (Onyx 0.14.0), avec sa famille `legacy`
+transitives ; `onyx-crypto` (Onyx 0.16.0), avec sa famille `legacy`
 pour WPA2 seulement (`sha1`, `hmac`, `pbkdf2`, `aes`, `aes-kw`, épinglées
-par Onyx). Tourmaline ne contient aucun code cryptographique : toute la
+par Onyx) ; pour TLS, `onyx-rustls` (même révision), `rustls` =0.23.49
+sans fonctionnalité par défaut et l'arbre qu'Onyx a relu, et
+`webpki-roots` =1.0.12 (des données). Sur la cible nue, les moteurs
+logiciels de la cryptographie sont imposés par `.cargo/config.toml`. Tourmaline ne contient aucun code cryptographique : toute la
 cryptographie passe par Onyx.
 La porte refuse toute autre crate ; raisons et relecture dans
 [docs/dependances.md](docs/dependances.md).

@@ -2,6 +2,7 @@
 //! la passerelle et le serveur DNS, sert des baux DHCP et répond aux
 //! questions DNS (enregistrements A) d'après une table de noms.
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec;
@@ -94,22 +95,30 @@ pub struct Lan {
     config: LanConfig,
     counters: Counters,
     outgoing: VecDeque<Vec<u8>>,
-    echo: Option<EchoServer>,
+    server: Option<TcpServer>,
 }
 
 impl Lan {
     /// Un réseau réglé par `config`.
     #[must_use]
     pub fn new(config: LanConfig) -> Self {
-        let echo = config
+        let server = config
             .tcp_echo_port
-            .map(|port| EchoServer::new(&config, port));
+            .map(|port| TcpServer::new(&config, port, Box::new(Echo)));
         Self {
             config,
             counters: Counters::default(),
             outgoing: VecDeque::new(),
-            echo,
+            server,
         }
+    }
+
+    /// Le même réseau, avec `service` derrière le port TCP `port` de la
+    /// passerelle (à la place du serveur d'écho de la configuration).
+    #[must_use]
+    pub fn with_tcp_service(mut self, port: u16, service: Box<dyn TcpService>) -> Self {
+        self.server = Some(TcpServer::new(&self.config, port, service));
+        self
     }
 
     /// Ce que les serveurs ont vu.
@@ -133,9 +142,9 @@ impl Lan {
 
     /// La prochaine trame pour le client.
     pub fn pop(&mut self) -> Option<Vec<u8>> {
-        if let Some(echo) = self.echo.as_mut() {
-            echo.poll();
-            self.outgoing.extend(echo.outbox.drain(..));
+        if let Some(server) = self.server.as_mut() {
+            server.poll();
+            self.outgoing.extend(server.outbox.drain(..));
         }
         self.outgoing.pop_front()
     }
@@ -147,10 +156,10 @@ impl Lan {
     fn try_handle(&mut self, frame: &[u8]) -> Option<()> {
         let ethernet = EthernetFrame::new_checked(frame).ok()?;
         let repr = EthernetRepr::parse(&ethernet).ok()?;
-        if let Some(echo) = self.echo.as_mut()
-            && echo.wants(repr.ethertype, ethernet.payload())
+        if let Some(server) = self.server.as_mut()
+            && server.wants(repr.ethertype, ethernet.payload())
         {
-            echo.inbox.push_back(frame.to_vec());
+            server.inbox.push_back(frame.to_vec());
             return Some(());
         }
         match repr.ethertype {
@@ -394,23 +403,50 @@ fn parse_question(query: &[u8]) -> Option<(String, &[u8])> {
     Some((name, body.get(..end)?))
 }
 
-/// Un serveur d'écho TCP sur la passerelle : une vraie interface `smoltcp`
-/// côté serveur, qui reçoit le TCP et les réponses ARP du client.
-struct EchoServer {
+/// Ce qu'un serveur TCP du réseau simulé fait des octets reçus : il rend
+/// ceux à renvoyer. Une connexion à la fois.
+pub trait TcpService {
+    /// Rend les octets à envoyer en réponse à `received`.
+    fn exchange(&mut self, received: &[u8]) -> Vec<u8>;
+
+    /// Vrai quand le service a tout dit : la connexion est fermée une fois
+    /// ses octets envoyés.
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+/// Le service d'écho : il renvoie ce qu'il reçoit.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Echo;
+
+impl TcpService for Echo {
+    fn exchange(&mut self, received: &[u8]) -> Vec<u8> {
+        received.to_vec()
+    }
+}
+
+/// Un serveur TCP sur la passerelle : une vraie interface `smoltcp` côté
+/// serveur, qui reçoit le TCP et les réponses ARP du client, et un
+/// [`TcpService`].
+struct TcpServer {
     iface: Interface,
     sockets: SocketSet<'static>,
     socket: SocketHandle,
     port: u16,
+    service: Box<dyn TcpService>,
+    /// Octets du service pas encore acceptés par la socket.
+    pending: Vec<u8>,
     inbox: VecDeque<Vec<u8>>,
     outbox: VecDeque<Vec<u8>>,
     clock_ms: i64,
 }
 
-impl core::fmt::Debug for EchoServer {
+impl core::fmt::Debug for TcpServer {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("EchoServer")
+        f.debug_struct("TcpServer")
             .field("port", &self.port)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -475,8 +511,8 @@ fn listening_socket(port: u16) -> tcp::Socket<'static> {
     socket
 }
 
-impl EchoServer {
-    fn new(config: &LanConfig, port: u16) -> Self {
+impl TcpServer {
+    fn new(config: &LanConfig, port: u16, service: Box<dyn TcpService>) -> Self {
         let mut inbox = VecDeque::new();
         let mut outbox = VecDeque::new();
         let mut wire = Wire {
@@ -503,6 +539,8 @@ impl EchoServer {
             sockets,
             socket,
             port,
+            service,
+            pending: Vec::new(),
             inbox,
             outbox,
             clock_ms: 0,
@@ -528,19 +566,29 @@ impl EchoServer {
         };
         self.iface.poll(now, &mut wire, &mut self.sockets);
         let socket = self.sockets.get_mut::<tcp::Socket>(self.socket);
-        let room = socket.send_capacity().saturating_sub(socket.send_queue());
-        let mut buffer = vec![0; room.min(4_096)];
-        if socket.can_recv()
-            && let Ok(n) = socket.recv_slice(&mut buffer)
-        {
-            let _ = socket.send_slice(buffer.get(..n).unwrap_or(&[]));
+        // Rien de nouveau n'est lu tant que la réponse précédente n'est
+        // pas partie : le service ne déborde jamais la socket.
+        if self.pending.is_empty() && socket.can_recv() {
+            let mut buffer = vec![0; 4_096];
+            if let Ok(n) = socket.recv_slice(&mut buffer) {
+                self.pending = self.service.exchange(buffer.get(..n).unwrap_or(&[]));
+            }
         }
-        if socket.state() == tcp::State::CloseWait && !socket.can_recv() {
+        if !self.pending.is_empty()
+            && let Ok(sent) = socket.send_slice(&self.pending)
+        {
+            self.pending.drain(..sent);
+        }
+        let done = self.service.finished() && self.pending.is_empty();
+        if (socket.state() == tcp::State::CloseWait && !socket.can_recv())
+            || (done && socket.state() == tcp::State::Established)
+        {
             socket.close();
         }
         if matches!(socket.state(), tcp::State::Closed | tcp::State::TimeWait) {
             socket.abort();
             *socket = listening_socket(self.port);
+            self.pending.clear();
         }
         let mut wire = Wire {
             inbox: &mut self.inbox,

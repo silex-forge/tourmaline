@@ -9,11 +9,12 @@ members = [
     "crates/tourmaline-manager",
     "crates/tourmaline-sim",
     "crates/tourmaline-stack",
+    "crates/tourmaline-tls",
     "crates/tourmaline-wpa",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -25,12 +26,19 @@ tourmaline-link = { path = "crates/tourmaline-link" }
 tourmaline-manager = { path = "crates/tourmaline-manager" }
 tourmaline-sim = { path = "crates/tourmaline-sim" }
 tourmaline-stack = { path = "crates/tourmaline-stack" }
+tourmaline-tls = { path = "crates/tourmaline-tls" }
 tourmaline-wpa = { path = "crates/tourmaline-wpa" }
 # Onyx, la seule couche cryptographique de Silex, à la révision de sa
-# version 0.14.0 : les octets secrets effacés à la libération, et la famille
+# version 0.16.0 : les octets secrets effacés à la libération, la famille
 # `legacy` (SHA-1, HMAC-SHA1, PBKDF2-HMAC-SHA1, AES key wrap), que seules les
-# crates de WPA2 demandent.
-onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "1bd8812f6fa8443a457aabb1cda68a585243a7a1", default-features = false }
+# crates de WPA2 demandent, et `onyx-rustls`, le fournisseur de TLS 1.3.
+onyx-crypto = { git = "https://github.com/silex-forge/onyx", rev = "266d4143381cb4f878b7ee2de6229f86d6eeb171", default-features = false }
+onyx-rustls = { git = "https://github.com/silex-forge/onyx", rev = "266d4143381cb4f878b7ee2de6229f86d6eeb171" }
+# TLS 1.3 : la version qu'Onyx épingle, sans ses fonctionnalités par défaut
+# (ni `std`, ni TLS 1.2, ni fournisseur en C).
+rustls = { version = "=0.23.49", default-features = false }
+# Les racines publiques (liste de Mozilla, par la CCADB), des données seules.
+webpki-roots = { version = "=1.0.12", default-features = false }
 # La pile TCP/IP (décision du propriétaire) : version figée exactement,
 # seulement ce qui sert (Ethernet, IPv4, DHCPv4, DNS, TCP, UDP), sans `std`
 # ni `log`. Transitives listées dans docs/dependances.md.
@@ -49,8 +57,16 @@ smoltcp = { version = "=0.14.0", default-features = false, features = [
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "deny"
-# Moteurs logiciels imposés sur la cible nue (`legacy` d'Onyx, .cargo/config.toml).
-unexpected_cfgs = { level = "deny", check-cfg = ['cfg(aes_backend, values("soft"))', 'cfg(sha1_backend, values("soft"))'] }
+# Moteurs logiciels imposés sur la cible nue (Onyx, .cargo/config.toml).
+unexpected_cfgs = { level = "deny", check-cfg = [
+    'cfg(aes_backend, values("soft"))',
+    'cfg(sha1_backend, values("soft"))',
+    'cfg(poly1305_backend, values("soft"))',
+    'cfg(chacha20_backend, values("soft"))',
+    'cfg(polyval_backend, values("soft"))',
+    'cfg(sha2_backend, values("soft", "riscv-zknh"))',
+    'cfg(curve25519_dalek_backend, values("serial", "simd", "fiat", "unstable_avx512"))',
+] }
 
 [workspace.lints.clippy]
 arithmetic_side_effects = "deny"

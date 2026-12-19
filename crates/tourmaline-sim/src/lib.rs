@@ -19,5 +19,5 @@ mod wifi;
 
 pub use ap::{ApHandshake, ApOptions, CounterNonces, MAX_RETRANSMITS};
 pub use ethernet::{EthernetHandle, SimEthernet};
-pub use lan::{Counters, Lan, LanConfig};
+pub use lan::{Counters, Echo, Lan, LanConfig, TcpService};
 pub use wifi::{AccessPoint, RETRANSMIT_POLLS, SimWifi, WifiHandle};
