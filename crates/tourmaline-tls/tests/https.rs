@@ -36,8 +36,9 @@ use tourmaline_manager::{Manager, OpenOnly, VolatileSecrets};
 use tourmaline_sim::{Lan, LanConfig, SimEthernet, TcpService};
 use tourmaline_stack::{Resolution, Stack};
 use tourmaline_tls::{
-    PLAIN_BACKLOG, SecondsClock, TlsError, TlsSession, TlsState, TlsStream, client_config,
-    public_roots,
+    CrlError, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, MissingStatus, PLAIN_BACKLOG, RevocationLists,
+    SecondsClock, TlsError, TlsSession, TlsState, TlsStream, client_config,
+    client_config_with_revocation, public_roots,
 };
 
 const MAC: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
@@ -150,9 +151,18 @@ fn extension(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
     seq(&[oid, critical, &der(0x04, value)])
 }
 
-/// Certificat de `subject` (clé `key`) signé par `issuer_key` au nom
-/// `issuer`, valable de 2020 jusqu'à `not_after` (UTCTime, `AAMMJJhhmmssZ`).
+/// Un numéro de série tiré au hasard, entier DER positif sans zéro de tête.
+fn serial() -> [u8; 16] {
+    let mut serial = random::<16>();
+    serial[0] = (serial[0] & 0x7f) | 0x01;
+    serial
+}
+
+/// Certificat numéro `serial` de `subject` (clé `key`) signé par
+/// `issuer_key` au nom `issuer`, valable de 2020 jusqu'à `not_after`
+/// (UTCTime, `AAMMJJhhmmssZ`).
 fn certificate(
+    serial: &[u8],
     subject: &str,
     key: &Key,
     issuer: &str,
@@ -160,8 +170,6 @@ fn certificate(
     not_after: &[u8],
     extensions: &[Vec<u8>],
 ) -> CertificateDer<'static> {
-    let mut serial = random::<16>();
-    serial[0] = (serial[0] & 0x7f) | 0x01;
     let algorithm = seq(&[OID_ED25519]);
     let public = der(
         0x03,
@@ -169,7 +177,7 @@ fn certificate(
     );
     let tbs = seq(&[
         &der(0xa0, &der(0x02, &[2])),
-        &der(0x02, &serial),
+        &der(0x02, serial),
         &algorithm,
         &name(issuer),
         &seq(&[&der(0x17, b"200101000000Z"), &der(0x17, not_after)]),
@@ -192,6 +200,12 @@ struct Pki {
     root: CertificateDer<'static>,
     chain: Vec<CertificateDer<'static>>,
     key: Key,
+    /// La clé de l'émetteur du certificat du serveur : elle signe ses CRL.
+    issuer_key: Key,
+    /// Le nom de cet émetteur.
+    issuer_name: String,
+    /// Le numéro de série du certificat du serveur.
+    leaf_serial: [u8; 16],
 }
 
 /// Nom de l'autorité d'essai.
@@ -206,24 +220,63 @@ fn pki(dns_name: &str, not_after: &[u8]) -> Pki {
 /// Comme [`pki`], sous une autorité nommée `authority_name`.
 fn pki_under(authority_name: &str, dns_name: &str, not_after: &[u8]) -> Pki {
     let authority = Key::new();
-    let key = Key::new();
-    let root = certificate(
+    let root = authority_certificate(
+        &serial(),
         authority_name,
         &authority,
         authority_name,
         &authority,
+    );
+    let (leaf, key, leaf_serial) = leaf(dns_name, authority_name, &authority, not_after);
+    Pki {
+        root: root.clone(),
+        chain: vec![leaf, root],
+        key,
+        issuer_key: authority,
+        issuer_name: authority_name.to_owned(),
+        leaf_serial,
+    }
+}
+
+/// Le certificat d'une autorité `subject` (clé `key`), signé par
+/// `issuer_key` au nom `issuer`.
+fn authority_certificate(
+    serial: &[u8],
+    subject: &str,
+    key: &Key,
+    issuer: &str,
+    issuer_key: &Key,
+) -> CertificateDer<'static> {
+    certificate(
+        serial,
+        subject,
+        key,
+        issuer,
+        issuer_key,
         b"491231235959Z",
         &[extension(
             OID_BASIC_CONSTRAINTS,
             true,
             &seq(&[&[0x01, 0x01, 0xff]]),
         )],
-    );
+    )
+}
+
+/// Le certificat d'un serveur `dns_name`, sa clé et son numéro de série.
+fn leaf(
+    dns_name: &str,
+    issuer: &str,
+    issuer_key: &Key,
+    not_after: &[u8],
+) -> (CertificateDer<'static>, Key, [u8; 16]) {
+    let key = Key::new();
+    let number = serial();
     let leaf = certificate(
+        &number,
         dns_name,
         &key,
-        authority_name,
-        &authority,
+        issuer,
+        issuer_key,
         not_after,
         &[
             extension(
@@ -234,11 +287,82 @@ fn pki_under(authority_name: &str, dns_name: &str, not_after: &[u8]) -> Pki {
             extension(OID_EXT_KEY_USAGE, false, &seq(&[OID_SERVER_AUTH])),
         ],
     );
-    Pki {
-        root: root.clone(),
-        chain: vec![leaf, root],
-        key,
+    (leaf, key, number)
+}
+
+/// Une autorité intermédiaire entre la racine et le serveur.
+struct Intermediate {
+    root_key: Key,
+    serial: [u8; 16],
+}
+
+/// Racine → intermédiaire → `site.test` ; le [`Pki`] rendu a pour
+/// émetteur l'intermédiaire.
+fn pki_with_intermediate() -> (Pki, Intermediate) {
+    let root_key = Key::new();
+    let middle_key = Key::new();
+    let middle_serial = serial();
+    let root = authority_certificate(&serial(), AUTHORITY, &root_key, AUTHORITY, &root_key);
+    let middle = authority_certificate(&middle_serial, MIDDLE, &middle_key, AUTHORITY, &root_key);
+    let (leaf, key, leaf_serial) = leaf("site.test", MIDDLE, &middle_key, b"301231235959Z");
+    (
+        Pki {
+            root: root.clone(),
+            chain: vec![leaf, middle, root],
+            key,
+            issuer_key: middle_key,
+            issuer_name: MIDDLE.to_owned(),
+            leaf_serial,
+        },
+        Intermediate {
+            root_key,
+            serial: middle_serial,
+        },
+    )
+}
+
+/// Nom de l'autorité intermédiaire d'essai.
+const MIDDLE: &str = "Intermediaire d'essai Tourmaline";
+
+const OID_CRL_NUMBER: &[u8] = &[0x06, 0x03, 0x55, 0x1d, 0x14];
+/// 2026-12-01 à 0 h UTC : la date d'émission des listes d'essai et des
+/// révocations qu'elles portent.
+const THIS_UPDATE: &[u8] = b"261201000000Z";
+/// Une prochaine mise à jour après [`NOW`] : liste fraîche.
+const FRESH: &[u8] = b"261226000000Z";
+/// Une prochaine mise à jour avant [`NOW`] : liste périmée.
+const STALE: &[u8] = b"261218000000Z";
+
+/// Une CRL v2 (RFC 5280, § 5) de l'émetteur `issuer`, signée par `key`,
+/// valable jusqu'à `next_update`, qui révoque les numéros `revoked`.
+fn crl(issuer: &str, key: &Key, next_update: &[u8], revoked: &[&[u8]]) -> Vec<u8> {
+    let algorithm = seq(&[OID_ED25519]);
+    let entries: Vec<Vec<u8>> = revoked
+        .iter()
+        .map(|number| seq(&[&der(0x02, number), &der(0x17, THIS_UPDATE)]))
+        .collect();
+    let mut tbs: Vec<Vec<u8>> = vec![
+        der(0x02, &[1]),
+        algorithm.clone(),
+        name(issuer),
+        der(0x17, THIS_UPDATE),
+        der(0x17, next_update),
+    ];
+    if !entries.is_empty() {
+        tbs.push(seq(&entries.iter().map(Vec::as_slice).collect::<Vec<_>>()));
     }
+    tbs.push(der(
+        0xa0,
+        &seq(&[&extension(OID_CRL_NUMBER, false, &der(0x02, &[1]))]),
+    ));
+    let tbs = seq(&tbs.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    let signature = der(0x03, &[&[0u8][..], &key.0.sign(&tbs).to_bytes()].concat());
+    seq(&[&tbs, &algorithm, &signature])
+}
+
+/// La CRL de l'émetteur de `pki`, fraîche, qui révoque `revoked`.
+fn crl_of(pki: &Pki, revoked: &[&[u8]]) -> Vec<u8> {
+    crl(&pki.issuer_name, &pki.issuer_key, FRESH, revoked)
 }
 
 fn valid() -> Pki {
@@ -252,6 +376,18 @@ fn roots_of(pki: &Pki) -> RootCertStore {
 }
 
 // --- Le serveur HTTPS du réseau simulé --------------------------------------
+
+/// La configuration du serveur : la chaîne et la clé de `pki`.
+fn server_config(pki: &Pki) -> Arc<ServerConfig> {
+    let key: Arc<dyn SigningKey> = Arc::new(pki.key.clone());
+    let certified = CertifiedKey::new(pki.chain.clone(), key);
+    let config = ServerConfig::builder_with_provider(Arc::new(onyx_rustls::provider(&URANDOM)))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+    Arc::new(config)
+}
 
 /// L'alerte reçue du client par le serveur, s'il en a reçu une.
 type AlertSlot = Arc<Mutex<Option<AlertDescription>>>;
@@ -268,14 +404,7 @@ struct Https {
 
 impl Https {
     fn new(pki: &Pki, body: &str, alert: AlertSlot) -> Self {
-        let key: Arc<dyn SigningKey> = Arc::new(pki.key.clone());
-        let certified = CertifiedKey::new(pki.chain.clone(), key);
-        let config = ServerConfig::builder_with_provider(Arc::new(onyx_rustls::provider(&URANDOM)))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
-        let mut conn = ServerConnection::new(Arc::new(config)).unwrap();
+        let mut conn = ServerConnection::new(server_config(pki)).unwrap();
         // Toute la page d'un coup, même grande : le réseau en règle le pas.
         conn.set_buffer_limit(None);
         Self {
@@ -608,4 +737,307 @@ fn random_bytes_never_panic() {
             other => panic!("{input:02x?} : {other:?}"),
         }
     }
+}
+
+// --- Révocation : des CRL données par l'appelant ---------------------------
+
+/// Les listes `crls`, toutes acceptées, sous la politique `missing`.
+fn lists(missing: MissingStatus, crls: &[Vec<u8>]) -> RevocationLists {
+    let mut lists = RevocationLists::new(missing);
+    for crl in crls {
+        lists.add(crl).unwrap();
+    }
+    lists
+}
+
+/// Un client qui croit la racine de `pki` et juge la révocation par `crls`.
+fn config_revoking(pki: &Pki, missing: MissingStatus, crls: &[Vec<u8>]) -> Arc<ClientConfig> {
+    client_config_with_revocation(
+        &URANDOM,
+        Arc::new(SecondsClock(now)),
+        roots_of(pki),
+        lists(missing, crls),
+    )
+    .unwrap()
+}
+
+/// Une poignée de main en mémoire, sans réseau, entre `client` et le
+/// serveur de `served` : l'état où elle finit.
+fn handshake(served: &Pki, client: Arc<ClientConfig>) -> TlsState {
+    let mut server = ServerConnection::new(server_config(served)).unwrap();
+    let mut session = TlsSession::new(client, "site.test").unwrap();
+    for _ in 0..16 {
+        let sent = session.take_outgoing();
+        let mut input = &sent[..];
+        while !input.is_empty() {
+            if server.read_tls(&mut input).is_err() || server.process_new_packets().is_err() {
+                break;
+            }
+        }
+        let mut back = Vec::new();
+        while server.wants_write() {
+            if server.write_tls(&mut back).is_err() {
+                break;
+            }
+        }
+        session.received(&back);
+        if session.state() != TlsState::Handshaking {
+            break;
+        }
+    }
+    session.state()
+}
+
+#[test]
+fn a_certificate_absent_from_a_fresh_list_is_accepted() {
+    let served = valid();
+    // Même en refusant tout statut inconnu : la liste couvre l'émetteur.
+    for crl in [crl_of(&served, &[]), crl_of(&served, &[&serial()])] {
+        let client = config_revoking(&served, MissingStatus::Refuse, &[crl]);
+        let response = fetch(&served, client, "site.test").unwrap();
+        assert!(response.ends_with(BODY), "{response}");
+    }
+}
+
+#[test]
+fn a_revoked_certificate_is_refused_with_certificate_revoked() {
+    let served = valid();
+    let crls = [crl_of(&served, &[&serial(), &served.leaf_serial])];
+    let client = config_revoking(&served, MissingStatus::Accept, &crls);
+    let (error, alert) = refused(&served, client, "site.test");
+    assert_eq!(error, TlsError::Revoked);
+    assert_eq!(alert, Some(AlertDescription::CertificateRevoked));
+}
+
+#[test]
+fn a_chain_covered_at_every_level_is_accepted() {
+    let (served, middle) = pki_with_intermediate();
+    let crls = [
+        crl(AUTHORITY, &middle.root_key, FRESH, &[]),
+        crl_of(&served, &[]),
+    ];
+    let client = config_revoking(&served, MissingStatus::Refuse, &crls);
+    assert_eq!(handshake(&served, client), TlsState::Open);
+}
+
+#[test]
+fn a_revoked_intermediate_is_refused() {
+    let (served, middle) = pki_with_intermediate();
+    let crls = [
+        crl(AUTHORITY, &middle.root_key, FRESH, &[&middle.serial]),
+        crl_of(&served, &[]),
+    ];
+    let client = config_revoking(&served, MissingStatus::Accept, &crls);
+    let (error, alert) = refused(&served, client, "site.test");
+    assert_eq!(error, TlsError::Revoked);
+    assert_eq!(alert, Some(AlertDescription::CertificateRevoked));
+}
+
+#[test]
+fn a_stale_list_is_refused() {
+    // Même sous la politique qui accepte l'inconnu : une liste donnée et
+    // périmée dit que sa mise à jour a cassé.
+    let served = valid();
+    let crls = [crl(&served.issuer_name, &served.issuer_key, STALE, &[])];
+    let client = config_revoking(&served, MissingStatus::Accept, &crls);
+    let (error, alert) = refused(&served, client, "site.test");
+    assert_eq!(error, TlsError::RevocationListExpired);
+    assert_eq!(alert, Some(AlertDescription::UnknownCA));
+}
+
+#[test]
+fn a_list_signed_by_another_key_is_refused() {
+    // Le nom de l'émetteur, pas sa clé : la signature de la liste ne tient
+    // pas, la liste ne vaut rien et le certificat n'est pas jugé bon.
+    let served = valid();
+    let crls = [crl(&served.issuer_name, &Key::new(), FRESH, &[])];
+    let client = config_revoking(&served, MissingStatus::Accept, &crls);
+    let (error, alert) = refused(&served, client, "site.test");
+    assert_eq!(error, TlsError::BadRevocationList);
+    assert_eq!(alert, Some(AlertDescription::HandshakeFailure));
+}
+
+#[test]
+fn without_a_list_for_the_issuer_the_policy_decides() {
+    // La liste d'une autre autorité, qui révoque le même numéro : elle ne
+    // fait pas autorité pour ce certificat.
+    let served = valid();
+    let stranger = pki_under("Autre autorite", "site.test", b"301231235959Z");
+    let crls = [crl_of(&stranger, &[&served.leaf_serial])];
+
+    let lenient = config_revoking(&served, MissingStatus::Accept, &crls);
+    assert!(
+        fetch(&served, lenient, "site.test")
+            .unwrap()
+            .ends_with(BODY)
+    );
+
+    let strict = config_revoking(&served, MissingStatus::Refuse, &crls);
+    let (error, alert) = refused(&served, strict, "site.test");
+    assert_eq!(error, TlsError::RevocationUnknown);
+    assert_eq!(alert, Some(AlertDescription::UnknownCA));
+}
+
+#[test]
+fn the_default_policy_accepts_an_issuer_without_a_list() {
+    assert_eq!(MissingStatus::default(), MissingStatus::Accept);
+    assert_eq!(RevocationLists::default().missing(), MissingStatus::Accept);
+}
+
+#[test]
+fn refusing_the_unknown_without_any_list_is_a_configuration_error() {
+    // Sinon rustls ne jugerait rien, et tout serait accepté.
+    let refused = client_config_with_revocation(
+        &URANDOM,
+        Arc::new(SecondsClock(now)),
+        roots_of(&valid()),
+        RevocationLists::new(MissingStatus::Refuse),
+    );
+    assert_eq!(refused.unwrap_err(), TlsError::Config);
+}
+
+#[test]
+fn without_any_list_nothing_changes() {
+    let served = valid();
+    let client = client_config_with_revocation(
+        &URANDOM,
+        Arc::new(SecondsClock(now)),
+        roots_of(&served),
+        RevocationLists::default(),
+    )
+    .unwrap();
+    assert_eq!(handshake(&served, client), TlsState::Open);
+}
+
+#[test]
+fn a_list_is_judged_when_it_is_given() {
+    let served = valid();
+    let good = crl_of(&served, &[]);
+    let mut lists = RevocationLists::new(MissingStatus::Accept);
+    for len in 0..good.len() {
+        assert_eq!(lists.add(&good[..len]), Err(CrlError::Malformed), "{len}");
+    }
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert_eq!(lists.add(&trailing), Err(CrlError::Malformed));
+    assert!(lists.is_empty());
+    assert_eq!(lists.add(&good), Ok(()));
+    // Même émetteur, même point de distribution : laquelle croire ?
+    assert_eq!(
+        lists.add(&crl_of(&served, &[&serial()])),
+        Err(CrlError::Duplicate)
+    );
+    assert_eq!(lists.len(), 1);
+}
+
+/// Une CRL d'environ `size` octets : des révocations sans importance.
+fn crl_sized(issuer: &str, key: &Key, size: usize) -> Vec<u8> {
+    let numbers: Vec<[u8; 16]> = (0..size / 35).map(|_| serial()).collect();
+    let refs: Vec<&[u8]> = numbers.iter().map(|n| &n[..]).collect();
+    crl(issuer, key, FRESH, &refs)
+}
+
+#[test]
+fn lists_are_bounded_in_size_and_count() {
+    let key = Key::new();
+    let mut lists = RevocationLists::new(MissingStatus::Accept);
+    // Trop grande : refusée avant toute analyse.
+    let big = crl_sized("Grande", &key, MAX_CRL_LEN + 64);
+    assert!(big.len() > MAX_CRL_LEN);
+    assert_eq!(lists.add(&big), Err(CrlError::TooLarge));
+    // Le total : des listes presque pleines jusqu'à la borne.
+    let mut total = 0;
+    let mut index = 0;
+    loop {
+        let crl = crl_sized(&format!("Lourde {index}"), &key, MAX_CRL_LEN - 1024);
+        index += 1;
+        if total + crl.len() > MAX_CRLS_TOTAL {
+            assert_eq!(lists.add(&crl), Err(CrlError::Full));
+            break;
+        }
+        assert_eq!(lists.add(&crl), Ok(()));
+        total += crl.len();
+    }
+    // Le nombre : des listes minuscules jusqu'à la borne.
+    let mut lists = RevocationLists::new(MissingStatus::Accept);
+    for index in 0..MAX_CRLS {
+        lists
+            .add(&crl(&format!("Autorite {index}"), &key, FRESH, &[]))
+            .unwrap();
+    }
+    assert_eq!(
+        lists.add(&crl("Une de trop", &key, FRESH, &[])),
+        Err(CrlError::Full)
+    );
+}
+
+#[test]
+fn hostile_lists_never_panic() {
+    let mut lists = RevocationLists::new(MissingStatus::Accept);
+    // Octets au hasard.
+    for _ in 0..2_000 {
+        let len = usize::from(u16::from_le_bytes(random::<2>()) % 2048);
+        let mut input = vec![0u8; len];
+        URANDOM.fill(&mut input).unwrap();
+        let _ = lists.add(&input);
+    }
+    // Une imbrication profonde de SEQUENCE : refusée, sans débordement de
+    // pile.
+    let mut nested = Vec::new();
+    for _ in 0..2_000 {
+        nested = der(0x30, &nested);
+    }
+    assert_eq!(lists.add(&nested), Err(CrlError::Malformed));
+    // Des longueurs qui mentent : annoncées plus grandes que l'entrée.
+    for header in [
+        &[0x30, 0x84, 0xff, 0xff, 0xff, 0xff][..],
+        &[0x30, 0x83, 0xff, 0xff, 0xff, 0x30, 0x00],
+        &[0x30, 0x80, 0x00, 0x00],
+    ] {
+        assert_eq!(lists.add(header), Err(CrlError::Malformed));
+    }
+    // Chaque octet d'une vraie liste, retourné, puis remplacé au hasard.
+    let served = valid();
+    let good = crl_of(&served, &[&served.leaf_serial]);
+    for position in 0..good.len() {
+        for flip in [0xff, random::<1>()[0] | 1] {
+            let mut mutated = good.clone();
+            mutated[position] ^= flip;
+            let mut fresh = RevocationLists::new(MissingStatus::Accept);
+            let _ = fresh.add(&mutated);
+        }
+    }
+}
+
+#[test]
+fn no_altered_revoking_list_lets_the_certificate_through() {
+    // Sous la politique stricte, une liste qui révoque le certificat, puis
+    // altérée d'un bit en chaque octet : soit refusée à l'entrée, soit la
+    // poignée de main échoue — jamais ouverte.
+    let served = valid();
+    let revoking = crl_of(&served, &[&served.leaf_serial]);
+    let mut handshakes = 0;
+    for position in 0..revoking.len() {
+        let mut mutated = revoking.clone();
+        mutated[position] ^= 0x01;
+        let mut lists = RevocationLists::new(MissingStatus::Refuse);
+        if lists.add(&mutated).is_err() {
+            continue;
+        }
+        let client = client_config_with_revocation(
+            &URANDOM,
+            Arc::new(SecondsClock(now)),
+            roots_of(&served),
+            lists,
+        )
+        .unwrap();
+        handshakes += 1;
+        assert!(
+            matches!(handshake(&served, client), TlsState::Failed(_)),
+            "octet {position}"
+        );
+    }
+    // Les altérations de la signature et des dates passent l'analyse : la
+    // vérification de la signature les arrête.
+    assert!(handshakes > 64, "{handshakes}");
 }

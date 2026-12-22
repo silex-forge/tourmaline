@@ -1,5 +1,55 @@
 # Journal des versions de Tourmaline
 
+## 0.8.0 — 2026-12-22 · « Révoqué, donc refusé »
+
+- **Note de conception** `docs/design/2026-12-22-revocation.md` : la
+  menace (certificat révoqué encore valable, accepté par la 0.7.0), ce que
+  le client vérifiait déjà, cinq variantes (OCSP agrafé et must-staple,
+  OCSP direct — écarté : il apprend au répondeur le site visité —, CRL,
+  liste compacte embarquée, courte durée), leur coût, leur mode d'échec.
+  Retenue : **des CRL fournies par l'appelant**, vérifiées par
+  `rustls-webpki` avec les algorithmes d'Onyx. Raisons : OCSP disparaît du
+  web public (facultatif pour le CA/B Forum, répondeurs de Let's Encrypt
+  éteints en 2025), et Onyx n'a pas d'analyseur OCSP, que la règle de
+  Silex interdit d'écrire dans Tourmaline (demande faite à Onyx).
+- **`client_config_with_revocation`** : toute la chaîne (serveur et
+  intermédiaires) jugée par les listes de `RevocationLists`, à l'heure de
+  `SecondsClock` : certificat listé refusé (`TlsError::Revoked`, alerte
+  `certificate_revoked`), liste périmée refusée
+  (`TlsError::RevocationListExpired`, `unknown_ca`), liste au nom de
+  l'émetteur mais d'une autre clé, ou émetteur sans droit de signer des
+  listes, refusée (`TlsError::BadRevocationList`, `handshake_failure`).
+- **Politique explicite** `MissingStatus` quand aucune liste ne fait
+  autorité pour un certificat : `Accept` par défaut (échec ouvert, justifié
+  au README : Silex ne tient pas encore à jour les listes publiques), ou
+  `Refuse` (`TlsError::RevocationUnknown`, `unknown_ca`) ; `Refuse` sans
+  aucune liste est une erreur de configuration, car `rustls` ne jugerait
+  alors rien. Sans liste et sous `Accept`, la configuration est celle de
+  `client_config`, inchangée.
+- **Entrée bornée** : `RevocationLists::add` refuse une liste de plus de
+  1 Mio (`MAX_CRL_LEN`, avant toute analyse), au-delà de 4 Mio ou 64
+  listes (`MAX_CRLS_TOTAL`, `MAX_CRLS`), illisible (tronquée, suivie
+  d'octets, version autre que 2, delta…), ou en double (même émetteur,
+  même point de distribution : `rustls-webpki` ne prendrait que la
+  première) ; une liste refusée n'ôte pas les autres.
+- **Essais** (dix rouges contre une interface sans effet, avant
+  l'implémentation : les listes données étaient ignorées), listes et
+  certificats d'essai écrits pendant l'essai, clés Ed25519 tirées au
+  hasard et jamais gardées : liste fraîche sans le certificat acceptée
+  (même sous `Refuse`), certificat révoqué, intermédiaire révoqué, liste
+  périmée, liste d'une autre clé, liste d'une autre autorité sous les deux
+  politiques, chaîne couverte à chaque niveau, bornes, troncature à chaque
+  longueur ; fuzz sans panique (2 000 entrées au hasard, 2 000 SEQUENCE
+  imbriquées, longueurs menteuses, chaque octet d'une vraie liste altéré) ;
+  chaque octet d'une liste qui révoque, altéré d'un bit, ne laisse jamais
+  passer le certificat. Poignée de main en mémoire pour ces essais
+  (`handshake`), serveur d'essai factorisé (`server_config`).
+- `rustls-webpki` =0.103.17 (déjà dans l'arbre par `rustls`, même
+  fonctionnalité `alloc`) lu directement par `tourmaline-tls`.
+- Rapport d'audit : constat R1 (révocation) levé en partie et reformulé
+  (R1′ échec ouvert sans liste, R2 OCSP ignoré, R3 portée des listes) ;
+  README (section « Révocation des certificats »), dépendances à jour.
+
 ## 0.7.0 — 2026-12-19 · « Une alerte avant de fermer »
 
 - **Alerte TLS au refus d'un certificat** : le client 0.6.0 refusait un

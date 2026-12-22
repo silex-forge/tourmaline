@@ -41,6 +41,18 @@ pub enum TlsError {
     /// Le certificat est refusé pour une autre raison (signature,
     /// encodage, extension…).
     BadCertificate,
+    /// Le certificat du serveur, ou un intermédiaire, est révoqué par la
+    /// liste de son émetteur (alerte `certificate_revoked`).
+    Revoked,
+    /// Aucune liste ne fait autorité pour un certificat de la chaîne, et
+    /// la politique est [`crate::MissingStatus::Refuse`] (`unknown_ca`).
+    RevocationUnknown,
+    /// La liste de l'émetteur est périmée : sa prochaine mise à jour est
+    /// passée (`unknown_ca`).
+    RevocationListExpired,
+    /// La liste de l'émetteur ne porte pas sa signature, ou il n'a pas le
+    /// droit de signer des listes (`handshake_failure`).
+    BadRevocationList,
     /// Le serveur a mis fin par une alerte.
     PeerAlert,
     /// Le protocole a été violé, ou la connexion TCP a cédé.
@@ -58,8 +70,15 @@ impl TlsError {
                 CertificateError::UnknownIssuer => Self::UnknownIssuer,
                 CertificateError::NotValidForName
                 | CertificateError::NotValidForNameContext { .. } => Self::WrongName,
+                CertificateError::Revoked => Self::Revoked,
+                CertificateError::UnknownRevocationStatus => Self::RevocationUnknown,
+                CertificateError::ExpiredRevocationList
+                | CertificateError::ExpiredRevocationListContext { .. } => {
+                    Self::RevocationListExpired
+                }
                 _ => Self::BadCertificate,
             },
+            rustls::Error::InvalidCertRevocationList(_) => Self::BadRevocationList,
             rustls::Error::AlertReceived(_) => Self::PeerAlert,
             _ => Self::Protocol,
         }

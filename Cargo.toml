@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -40,6 +40,10 @@ zeroize = { version = "=1.9.2", default-features = false }
 # TLS 1.3 : la version qu'Onyx épingle, sans ses fonctionnalités par défaut
 # (ni `std`, ni TLS 1.2, ni fournisseur en C).
 rustls = { version = "=0.23.49", default-features = false }
+# Le vérificateur de rustls, déjà dans l'arbre par lui, à la même version et
+# avec la même fonctionnalité : lu directement pour juger une CRL à son
+# entrée (taille, analyse, émetteur), avant de la donner à rustls.
+rustls-webpki = { version = "=0.103.17", default-features = false, features = ["alloc"] }
 # Les racines publiques (liste de Mozilla, par la CCADB), des données seules.
 webpki-roots = { version = "=1.0.12", default-features = false }
 # La pile TCP/IP (décision du propriétaire) : version figée exactement,
