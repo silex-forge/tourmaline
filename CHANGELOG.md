@@ -1,5 +1,70 @@
 # Journal des versions de Tourmaline
 
+## 0.9.0 — 2026-12-23 · « Révocation durcie »
+
+Suite de la relecture indépendante de la révocation de la 0.8.0 ; tous les
+constats corrigés ou écrits comme limite : `docs/audit/2026-12-23-revocation.md`.
+**L'API publique change** (d'où une version mineure).
+
+- **Une liste refusée fait échouer la configuration** (M1) : le premier
+  refus de `RevocationLists::add` est retenu (`RevocationLists::refusal`),
+  et `client_config_with_revocation` rend alors
+  `TlsError::RevocationListRefused(CrlRefusal { index, reason })` — rang de
+  la liste dans l'ordre donné et raison. Plus aucun chemin où une liste
+  donnée est écartée et son émetteur traité « sans liste ». Les raisons de
+  `rustls-webpki`, qui analyse déjà chaque liste en entier à l'entrée, sont
+  rendues typées : `UnsupportedVersion`, `DeltaCrl`,
+  `UnsupportedCriticalExtension`, `UnsupportedScope` (liste indirecte,
+  découpée par raisons, point de distribution sans nom complet),
+  `UnsupportedRevocationReason`, en plus de `TooLarge`, `Full`, `Malformed`.
+- **Politique choisie par l'appelant, sans défaut** (M2) :
+  `MissingStatus { Accept, Refuse }` devient `RevocationPolicy { Lenient,
+  Strict }`. `Strict` (`UnknownStatusPolicy::Deny`) exige une liste qui
+  fait autorité pour chaque maillon du chemin retenu, racine exceptée ; comme
+  `rustls-webpki` essaie tous les chemins, un chemin par une signature
+  croisée sans liste est refusé lui aussi. `Lenient` garde le comportement
+  de la 0.8.0 et la documentation ne dit plus qu'il « juge toute la
+  chaîne » : il ne juge que les émetteurs dont une liste est installée, au
+  même nom octet pour octet. Les deux refusent une liste périmée qui fait
+  autorité (`ExpirationPolicy::Enforce`). Essais : intermédiaire révoqué présenté
+  aussi sous une seconde racine sans liste (passe sous `Lenient`, refusé
+  sous `Strict`), liste au nom codé en PrintableString (idem).
+- **Doublons refusés, jamais « la première gagne »** (m1) : une seconde
+  liste du même émetteur au même champ (toutes deux complètes, ou au même
+  point de distribution) est refusée (`Duplicate { first }`) ; une liste
+  complète et une liste découpée du même émetteur, que `rustls-webpki`
+  jugerait par la première dans l'ordre, sont refusées
+  (`Overlapping { first }`) ; la raison ne dépend pas de l'ordre, et la
+  configuration échoue. Deux points de distribution différents (listes
+  découpées) restent permis.
+- **Liste émise dans le futur refusée** (m2) : `rustls-webpki` jette
+  `thisUpdate` ; Tourmaline la lit à l'entrée, et un vérificateur qui
+  enveloppe `WebPkiServerVerifier` refuse la poignée de main quand un
+  certificat présenté a pour émetteur celui d'une liste émise plus de
+  600 s (`CRL_CLOCK_SKEW`) après l'heure de la poignée :
+  `TlsError::RevocationListNotYetValid`, alerte `access_denied`. Jugée à la
+  poignée et non à la configuration, car l'heure peut y être inconnue. La
+  date relue est validée (jours par mois, années bissextiles, heures,
+  minutes, secondes) ; `rustls-webpki` valide déjà ainsi `thisUpdate` et
+  `nextUpdate` à l'entrée (essai : une liste au 31 février est refusée).
+- **Mémoire mesurée** (m3) : nouvel essai `tests/memoire.rs` (mémoire
+  résidente, chaque cas dans un processus neuf) : 4 Mio de listes tiennent
+  34,8 Mio aux plus petites entrées (8,7 fois) et 23,1 Mio aux numéros de
+  16 octets (5,8 fois), environ 190 à 200 octets par entrée ; commentaire
+  et README corrigés (la 0.8.0 disait « environ le double »).
+- **Essais manquants ajoutés** (m4) : extension critique inconnue, delta,
+  point de distribution partitionné et indirect, entrée indirecte, motif
+  inconnu, intermédiaire émetteur sans `cRLSign`, `thisUpdate` futur
+  (600 s accepté, 601 s refusé). Trouvé en l'écrivant : une racine
+  émettrice n'est pas jugée sur `cRLSign` (`rustls-webpki` ne garde pas
+  l'usage de clé d'une ancre) ; limite écrite.
+- **Aucune donnée applicative avant le verdict** : preuve par la lecture de
+  rustls 0.23.49 (fichier et ligne) dans la revue, et essai
+  `no_application_data_crosses_before_the_verdict` (page envoyée tôt par le
+  serveur, requête écrite tôt par le client : rien ne passe quand le
+  certificat est révoqué).
+- Aucune nouvelle dépendance ; README, note de conception et revues à jour.
+
 ## 0.8.0 — 2026-12-22 · « Révoqué, donc refusé »
 
 - **Note de conception** `docs/design/2026-12-22-revocation.md` : la

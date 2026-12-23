@@ -63,6 +63,10 @@ la signature avec les algorithmes du fournisseur d'Onyx.
   (`unknown_ca`) — une liste donnée exprès qui a vieilli dit que la mise à
   jour a cassé ; le cacher donnerait une fausse assurance, et l'attaquant
   du réseau ne peut pas la faire vieillir.
+- *(0.9.0 : `MissingStatus` est devenue `RevocationPolicy { Lenient, Strict }`,
+  sans défaut ; une liste refusée fait échouer la configuration ; voir
+  docs/audit/2026-12-23-revocation.md. Le texte qui suit est celui de la
+  0.8.0.)*
 - **Émetteur sans liste : politique `MissingStatus`, explicite.** Défaut :
   `Accept` (échec ouvert). Raison : Silex n'a pas encore de quoi tenir à
   jour les listes des autorités publiques ; avec `Refuse` par défaut, tout

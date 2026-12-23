@@ -45,7 +45,7 @@ pub enum TlsError {
     /// liste de son émetteur (alerte `certificate_revoked`).
     Revoked,
     /// Aucune liste ne fait autorité pour un certificat de la chaîne, et
-    /// la politique est [`crate::MissingStatus::Refuse`] (`unknown_ca`).
+    /// la politique est [`crate::RevocationPolicy::Strict`] (`unknown_ca`).
     RevocationUnknown,
     /// La liste de l'émetteur est périmée : sa prochaine mise à jour est
     /// passée (`unknown_ca`).
@@ -53,6 +53,13 @@ pub enum TlsError {
     /// La liste de l'émetteur ne porte pas sa signature, ou il n'a pas le
     /// droit de signer des listes (`handshake_failure`).
     BadRevocationList,
+    /// Une liste donnée a été refusée à son entrée : la configuration
+    /// n'est pas faite (rang de la liste et raison).
+    RevocationListRefused(crate::CrlRefusal),
+    /// Une liste de l'émetteur d'un certificat présenté est émise dans le
+    /// futur, au-delà de [`crate::CRL_CLOCK_SKEW`] (`access_denied`) :
+    /// horloge en retard, ou autorité qui antidate mal.
+    RevocationListNotYetValid,
     /// Le serveur a mis fin par une alerte.
     PeerAlert,
     /// Le protocole a été violé, ou la connexion TCP a cédé.
@@ -72,6 +79,8 @@ impl TlsError {
                 | CertificateError::NotValidForNameContext { .. } => Self::WrongName,
                 CertificateError::Revoked => Self::Revoked,
                 CertificateError::UnknownRevocationStatus => Self::RevocationUnknown,
+                // Seul `verifier::RevocationVerifier` la rend.
+                CertificateError::ApplicationVerificationFailure => Self::RevocationListNotYetValid,
                 CertificateError::ExpiredRevocationList
                 | CertificateError::ExpiredRevocationListContext { .. } => {
                     Self::RevocationListExpired

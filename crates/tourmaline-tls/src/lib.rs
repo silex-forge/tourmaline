@@ -4,8 +4,12 @@
 //!   le fournisseur cryptographique d'Onyx (`onyx-rustls`), la source
 //!   d'entropie et l'horloge de l'appelant, un magasin de racines ;
 //! - [`client_config_with_revocation`] et [`RevocationLists`] : la même,
-//!   qui juge en plus la révocation de toute la chaîne par des CRL que
-//!   l'appelant fournit, sous une politique explicite ([`MissingStatus`]) ;
+//!   qui juge en plus la révocation des certificats de la chaîne (feuille
+//!   et intermédiaires) par des CRL que l'appelant fournit, sous une
+//!   politique qu'il choisit ([`RevocationPolicy`]) : sous
+//!   [`RevocationPolicy::Strict`], chaque maillon doit être jugé par une
+//!   liste ; sous [`RevocationPolicy::Lenient`], seuls le sont ceux dont
+//!   l'émetteur a une liste installée ;
 //! - [`public_roots`] : les racines publiques (liste de Mozilla, par la
 //!   CCADB, crate `webpki-roots`) ;
 //! - [`SecondsClock`] : une horloge en secondes depuis 1970 vue par
@@ -29,6 +33,7 @@ extern crate alloc;
 mod revocation;
 mod session;
 mod stream;
+mod verifier;
 
 use alloc::sync::Arc;
 use core::time::Duration;
@@ -40,7 +45,8 @@ use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, RootCertStore};
 
 pub use revocation::{
-    CrlError, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, MissingStatus, RevocationLists,
+    CRL_CLOCK_SKEW, CrlError, CrlRefusal, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, RevocationLists,
+    RevocationPolicy,
 };
 pub use session::{PLAIN_BACKLOG, TlsError, TlsSession, TlsState};
 pub use stream::TlsStream;
@@ -85,47 +91,67 @@ pub fn client_config(
     Ok(Arc::new(config))
 }
 
-/// Comme [`client_config`], la révocation de chaque certificat de la
-/// chaîne (feuille et intermédiaires) jugée par les listes de
-/// `revocation`, à l'heure de `clock` : certificat listé refusé
-/// ([`TlsError::Revoked`]), liste périmée refusée
-/// ([`TlsError::RevocationListExpired`]), liste mal signée refusée
-/// ([`TlsError::BadRevocationList`]) ; sans liste qui fasse autorité, la
-/// politique [`RevocationLists::missing`] décide. Sans aucune liste et
-/// sous [`MissingStatus::Accept`], c'est [`client_config`].
+/// Comme [`client_config`], la révocation des certificats de la chaîne
+/// (feuille et intermédiaires) jugée par les listes de `revocation`, à
+/// l'heure de `clock` : certificat listé refusé ([`TlsError::Revoked`]),
+/// liste périmée refusée ([`TlsError::RevocationListExpired`]), liste
+/// émise dans le futur refusée ([`TlsError::RevocationListNotYetValid`]),
+/// liste mal signée ou d'un émetteur sans le droit `cRLSign` refusée
+/// ([`TlsError::BadRevocationList`]). Quand aucune liste ne fait autorité
+/// pour un maillon, la politique [`RevocationLists::policy`] décide :
+/// [`RevocationPolicy::Strict`] le refuse ([`TlsError::RevocationUnknown`]),
+/// [`RevocationPolicy::Lenient`] le laisse passer sans le juger. Sans
+/// aucune liste et sous [`RevocationPolicy::Lenient`], c'est
+/// [`client_config`].
+///
+/// Les deux politiques vérifient l'échéance (`nextUpdate`) de toute liste
+/// qui fait autorité (`ExpirationPolicy::Enforce` de `rustls-webpki`) et
+/// cherchent une liste pour chaque maillon, intermédiaires compris
+/// (`RevocationCheckDepth::Chain`, la racine exceptée). Seule
+/// [`RevocationPolicy::Strict`] juge ainsi toute la chaîne retenue ; sous
+/// [`RevocationPolicy::Lenient`], ne sont jugés que les maillons dont
+/// l'émetteur a une liste installée (au même nom octet pour octet et au
+/// même point de distribution).
 ///
 /// # Errors
-/// [`TlsError::Config`] si `rustls` refuse la combinaison, si `roots` est
-/// vide alors que des listes sont données, ou sous
-/// [`MissingStatus::Refuse`] sans aucune liste (`rustls` ne jugerait
-/// alors rien, et tout passerait).
+/// [`TlsError::RevocationListRefused`] si une liste a été refusée à son
+/// entrée (le premier refus : rang et raison) ; [`TlsError::Config`] si
+/// `rustls` refuse la combinaison, si `roots` est vide alors que des listes
+/// sont données, ou sous [`RevocationPolicy::Strict`] sans aucune liste
+/// (`rustls` ne jugerait alors rien, et tout passerait).
 pub fn client_config_with_revocation(
     entropy: &'static dyn SharedEntropy,
     clock: Arc<dyn TimeProvider>,
     roots: RootCertStore,
     revocation: RevocationLists,
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let missing = revocation.missing();
+    if let Some(refusal) = revocation.refusal() {
+        return Err(TlsError::RevocationListRefused(refusal));
+    }
+    let policy = revocation.policy();
     if revocation.is_empty() {
-        return match missing {
-            MissingStatus::Accept => client_config(entropy, clock, roots),
-            MissingStatus::Refuse => Err(TlsError::Config),
+        return match policy {
+            RevocationPolicy::Lenient => client_config(entropy, clock, roots),
+            RevocationPolicy::Strict => Err(TlsError::Config),
         };
     }
+    let (lists, issued) = revocation.into_parts();
     let provider = Arc::new(onyx_rustls::provider(entropy));
     let builder = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .with_crls(revocation.into_lists())
+        .with_crls(lists)
         // Une liste donnée et périmée : sa mise à jour a cassé.
         .enforce_revocation_expiration();
-    let builder = match missing {
-        MissingStatus::Accept => builder.allow_unknown_revocation_status(),
-        MissingStatus::Refuse => builder,
+    let builder = match policy {
+        RevocationPolicy::Lenient => builder.allow_unknown_revocation_status(),
+        RevocationPolicy::Strict => builder,
     };
-    let verifier = builder.build().map_err(|_| TlsError::Config)?;
+    let inner = builder.build().map_err(|_| TlsError::Config)?;
+    let verifier = Arc::new(verifier::RevocationVerifier { inner, issued });
     let config = ClientConfig::builder_with_details(provider, clock)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| TlsError::Config)?
-        .with_webpki_verifier(verifier)
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     Ok(Arc::new(config))
 }

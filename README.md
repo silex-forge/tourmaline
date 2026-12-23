@@ -6,12 +6,14 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.8.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.9.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
 d'Onyx 0.16.1 ; alerte TLS envoyée à chaque refus depuis la 0.7.0 ;
-révocation par des CRL fournies par l'appelant depuis la 0.8.0), testés
+révocation par des CRL fournies par l'appelant depuis la 0.8.0, durcie en
+0.9.0 : liste refusée = configuration refusée, politique `Strict` ou
+`Lenient` choisie par l'appelant), testés
 sur l'hôte ; revue de sécurité de TLS et WPA2 dans
 `docs/audit/2026-12-19-tls-wpa.md` ; sous Silex, sous QEMU, adresse par
 DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
@@ -117,8 +119,11 @@ tls.write(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n");
 // à chaque tour : manager.poll(..) ; tls.poll(manager.ip_mut()) ; tls.read(..)
 
 // Avec la révocation : des CRL (DER) obtenues par l'appelant.
-let mut listes = RevocationLists::new(MissingStatus::Accept);
-listes.add(&crl_der)?; // TooLarge, Full, Malformed ou Duplicate : refusée seule
+let mut listes = RevocationLists::new(RevocationPolicy::Lenient); // ou Strict
+for crl in &crls {
+    if let Err(refus) = listes.add(crl) { journal(refus) } // rang et raison
+}
+// Une seule liste refusée : Err(TlsError::RevocationListRefused(premier refus)).
 let config = client_config_with_revocation(&ENTROPIE, horloge, public_roots(), listes)?;
 ```
 
@@ -127,34 +132,82 @@ let config = client_config_with_revocation(&ENTROPIE, horloge, public_roots(), l
 Conception et choix : [docs/design/2026-12-22-revocation.md](docs/design/2026-12-22-revocation.md).
 
 `tourmaline-tls` juge la révocation par des **listes de révocation (CRL)
-que l'appelant fournit** ; il ne les télécharge pas. Chaque certificat de
-la chaîne (serveur et intermédiaires) est cherché dans la liste de son
-émetteur, dont la signature est vérifiée par Onyx, à l'heure de
-`SecondsClock`.
+que l'appelant fournit** ; il ne les télécharge pas. Un certificat de la
+chaîne (serveur et intermédiaires, pas la racine) est cherché dans la liste
+de son émetteur qui « fait autorité » : même nom d'émetteur octet pour
+octet et, si la liste a un point de distribution, une adresse commune avec
+celui du certificat. La signature de la liste est vérifiée par Onyx avec
+la clé de l'émetteur du chemin, à l'heure de `SecondsClock`. Relecture et
+durcissement de la 0.9.0 : [docs/audit/2026-12-23-revocation.md](docs/audit/2026-12-23-revocation.md).
 
 | Cas | Résultat | Alerte TLS envoyée |
 |---|---|---|
 | certificat absent d'une liste fraîche de son émetteur | accepté | — |
 | certificat listé (révoqué) | `TlsError::Revoked` | `certificate_revoked` |
 | liste de l'émetteur périmée (`nextUpdate` passé) | `TlsError::RevocationListExpired` | `unknown_ca` |
-| liste au nom de l'émetteur, mal signée ou émetteur sans droit de signer des listes | `TlsError::BadRevocationList` | `handshake_failure` |
-| aucune liste ne fait autorité, politique `Accept` | accepté | — |
-| aucune liste ne fait autorité, politique `Refuse` | `TlsError::RevocationUnknown` | `unknown_ca` |
+| liste émise plus de 600 s après l'heure (`thisUpdate` futur, `CRL_CLOCK_SKEW`) | `TlsError::RevocationListNotYetValid` | `access_denied` |
+| liste au nom de l'émetteur, mal signée, ou intermédiaire émetteur sans `cRLSign` | `TlsError::BadRevocationList` | `handshake_failure` |
+| aucune liste ne fait autorité, politique `Lenient` | accepté, maillon non jugé | — |
+| aucune liste ne fait autorité, politique `Strict` | `TlsError::RevocationUnknown` | `unknown_ca` |
+| une liste refusée à l'entrée | configuration refusée : `TlsError::RevocationListRefused` | — |
 
-**Politique par défaut : `MissingStatus::Accept` (échec ouvert).** Silex ne
-tient pas encore à jour les listes des autorités publiques ; refuser par
-défaut refuserait tout site public, et pousserait à désactiver la
-vérification. `Refuse` est pour une PKI fermée dont toutes les listes sont
-fournies ; sans aucune liste, `Refuse` est une erreur de configuration
-(`TlsError::Config`), car rien ne serait jugé.
+**Deux politiques, sans défaut : l'appelant choisit.**
 
-Bornes à l'entrée (`RevocationLists::add`) : 1 Mio par liste
-(`MAX_CRL_LEN`), 4 Mio en tout (`MAX_CRLS_TOTAL`), 64 listes (`MAX_CRLS`) ;
-une liste illisible ou en double (même émetteur, même point de
-distribution) est refusée seule, les autres restent.
+- `RevocationPolicy::Strict` : chaque certificat de la chaîne retenue, sauf
+  la racine, doit être jugé par une liste qui fait autorité ; `rustls-webpki`
+  essaie tous les chemins, et un chemin dont un maillon n'a pas de liste est
+  refusé comme un chemin révoqué. Pour une PKI fermée dont toutes les
+  listes sont fournies ; sans aucune liste, c'est une erreur de
+  configuration (`TlsError::Config`), car rien ne serait jugé.
+- `RevocationPolicy::Lenient` (échec ouvert) : seuls sont jugés les
+  certificats dont l'émetteur a une liste installée, au même nom et au même
+  point de distribution. **Ne juge pas « toute la chaîne »** : un
+  intermédiaire révoqué que le serveur présente aussi sous une signature
+  croisée d'une racine sans liste passe par ce second chemin, et une liste
+  qui code le nom de l'émetteur autrement que le certificat (PrintableString
+  au lieu de UTF8String) ne s'applique pas (deux essais le fixent). Pour le
+  web public, tant que Silex n'en tient pas les listes à jour : y refuser
+  l'inconnu refuserait tout site.
 
-Non couvert : OCSP agrafé et must-staple (ignorés : Onyx n'a pas encore
-d'analyseur OCSP), listes indirectes et delta, téléchargement et
+Les deux politiques refusent une liste périmée qui fait autorité
+(`ExpirationPolicy::Enforce`) et cherchent une liste pour les
+intermédiaires aussi (`RevocationCheckDepth::Chain`) ; sous `Lenient`, un
+intermédiaire n'est jugé que si son émetteur a une liste installée.
+
+**À l'entrée (`RevocationLists::add`)**, chaque liste est analysée comme
+le vérificateur l'analysera, et un refus nomme la liste (son rang) et la
+raison : `TooLarge` (plus de 1 Mio, `MAX_CRL_LEN`), `Full` (plus de 64 listes
+ou de 4 Mio en tout), `Malformed`, `UnsupportedVersion`, `DeltaCrl`,
+`UnsupportedCriticalExtension`, `UnsupportedScope` (liste indirecte,
+découpée par raisons, point de distribution sans nom complet),
+`UnsupportedRevocationReason`, `Duplicate { first }` (une liste du même
+émetteur couvre déjà le même champ : toutes deux complètes, ou au même
+point de distribution ; l'appelant ne donne que la plus récente),
+`Overlapping { first }` (une liste complète et une liste découpée du même
+émetteur : `rustls-webpki` jugerait par la première dans l'ordre ;
+l'appelant donne l'une ou les autres). Jamais « la première gagne », et la
+raison ne dépend pas de l'ordre. Des listes découpées à des points de
+distribution différents sont permises. **Un seul refus fait échouer la configuration** : aucune
+liste n'est écartée en silence, aucun émetteur ne devient « sans liste ».
+
+**Mémoire, mesurée** (`tests/memoire.rs`, sur l'hôte) : analysées, les
+listes tiennent environ 190 à 200 octets par entrée révoquée ; 4 Mio de
+listes (la borne) tiennent 34,8 Mio aux plus petites entrées (8,7 fois le
+DER) et 23,1 Mio aux numéros de 16 octets (5,8 fois). L'appelant ne donne
+que ce que son tas tient, à raison d'environ 9 fois la taille des listes.
+
+Limites écrites : la racine n'est pas jugée sur `cRLSign` (`rustls-webpki`
+ne garde pas l'usage de clé d'une ancre) ; deux listes du même émetteur
+codé autrement ne sont pas vues comme doublon ; deux listes découpées du
+même émetteur à des points de distribution différents mais qui partagent
+une adresse, ou qu'un certificat sans point de distribution voit toutes
+deux, sont jugées par la première trouvée ; la date d'émission n'est jugée
+que pour les émetteurs des certificats présentés ; les dates de la liste
+(`thisUpdate`, `nextUpdate`) sont validées par `rustls-webpki` (jours par
+mois, années bissextiles), et Tourmaline relit `thisUpdate` avec la même
+validation. Non couvert : OCSP agrafé
+et must-staple (ignorés : Onyx n'a pas encore d'analyseur OCSP), listes
+indirectes et delta (refusées à l'entrée), téléchargement et
 rafraîchissement des listes (à l'assemblage).
 
 ## Dépendances
