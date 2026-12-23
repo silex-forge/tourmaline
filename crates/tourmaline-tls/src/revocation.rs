@@ -27,14 +27,18 @@ use webpki::{CertRevocationList, OwnedCertRevocationList};
 /// privée ou les listes découpées des autorités publiques tiennent en
 /// quelques dizaines de Kio.
 pub const MAX_CRL_LEN: usize = 1 << 20;
-/// Taille maximale de toutes les listes ensemble, en octets. Une fois
-/// analysées, `rustls-webpki` les garde en arbre de numéros, bien plus
-/// gros que le DER : mesuré (essai `tests/memoire.rs`, 2026-12-23, sur
-/// l'hôte), 4 Mio de listes aux plus petites entrées tiennent 34,8 Mio
-/// (8,7 fois, environ 190 octets par entrée) et 4 Mio aux numéros de
-/// 16 octets 23,1 Mio (5,8 fois). C'est bien plus que le tas d'un petit
-/// service : l'appelant ne donne que ce que son quota tient, à raison
-/// d'environ 9 fois la taille des listes.
+/// Taille maximale de toutes les listes ensemble, en octets. Coût au tas,
+/// mesuré par un allocateur qui compte (essai
+/// `the_construction_is_measured_whole`, `add` puis
+/// `client_config_with_revocation`) : **gardé** 4,3 à 5,1 fois la taille
+/// des listes (l'arbre de numéros de `rustls-webpki`), **plus haut** jusqu'à
+/// 11,7 fois pour une seule liste aux plus petites entrées (8,1 fois aux
+/// numéros de 16 octets), 6 à 7,4 fois pour quatre listes d'1 Mio. Le pic
+/// vient de l'analyse de `rustls-webpki` (`to_owned`) : un `Vec` de toutes
+/// les entrées lues, qui double en grandissant, tenu en même temps que
+/// l'arbre qu'il remplit, une liste à la fois, pendant que le DER de toutes
+/// est encore tenu. Règle pour l'appelant : prévoir environ 6 fois la
+/// taille de toutes les listes, plus 7 fois celle de la plus grande.
 pub const MAX_CRLS_TOTAL: usize = 4 << 20;
 /// Nombre maximal de listes : `rustls-webpki` les parcourt une à une pour
 /// chaque certificat de la chaîne.

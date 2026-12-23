@@ -1598,3 +1598,243 @@ fn no_application_data_crosses_before_the_verdict() {
     assert_eq!(client_plain, BODY.as_bytes());
     assert_eq!(server_plain, b"GET / HTTP/1.1\r\n\r\n");
 }
+
+// --- Mémoire : ce que coûtent au tas la configuration et la session ---------
+
+/// Un allocateur qui compte, fil par fil, les octets demandés et le plus
+/// haut atteint, puis délègue à celui du système. Seul `unsafe` du dépôt,
+/// dans ce fichier d'essai : `GlobalAlloc` est un trait `unsafe`, et aucun
+/// autre moyen stable ne mesure le pic d'allocation. Les compteurs sont des
+/// `thread_local!` à initialisation constante et sans destructeur : y
+/// toucher n'alloue pas. Chaque essai tourne sur son fil : la mesure d'un
+/// essai ne voit pas les autres.
+#[allow(unsafe_code)]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    pub struct Counting;
+
+    fn grow(size: usize) {
+        let size = isize::try_from(size).unwrap_or(isize::MAX);
+        let now = NOW.get().saturating_add(size);
+        NOW.set(now);
+        if now > PEAK.get() {
+            PEAK.set(now);
+        }
+    }
+
+    // SAFETY : chaque appel est transmis tel quel à `System`, avec le même
+    // contrat ; seuls des compteurs du fil sont touchés en plus.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size());
+            // SAFETY : contrat de l'appelant, inchangé.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            grow(layout.size());
+            // SAFETY : contrat de l'appelant, inchangé.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let size = isize::try_from(layout.size()).unwrap_or(isize::MAX);
+            NOW.set(NOW.get().saturating_sub(size));
+            // SAFETY : contrat de l'appelant, inchangé.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+    }
+
+    /// Repart d'ici : le pic devient l'état présent ; rend l'état présent.
+    pub fn start() -> isize {
+        PEAK.set(NOW.get());
+        NOW.get()
+    }
+
+    /// Depuis `start` : (gardé, plus haut), en octets.
+    pub fn since(start: isize) -> (usize, usize) {
+        let at = |v: isize| usize::try_from(v.saturating_sub(start)).unwrap_or(0);
+        (at(NOW.get()), at(PEAK.get()))
+    }
+}
+
+#[global_allocator]
+static COUNTING: counting::Counting = counting::Counting;
+
+/// Ce que tient au tas la construction entière (`add` de chaque liste puis
+/// `client_config_with_revocation`) : (gardé, plus haut, plus haut pendant
+/// les seuls `add`), les listes d'entrée étant déjà faites.
+fn construction_cost(roots: RootCertStore, crls: &[Vec<u8>]) -> (usize, usize, usize) {
+    let start = counting::start();
+    let mut lists = RevocationLists::new(RevocationPolicy::Strict);
+    for crl in crls {
+        lists.add(crl).unwrap();
+    }
+    let (_, adding) = counting::since(start);
+    let config =
+        client_config_with_revocation(&URANDOM, Arc::new(SecondsClock(now)), roots, lists).unwrap();
+    let (kept, peak) = counting::since(start);
+    drop(config);
+    (kept, peak, adding)
+}
+
+/// Une liste d'environ `size` octets dont les numéros ont `serial_len`
+/// octets, distincts (de `base` en montant).
+fn crl_of_serials(issuer: &str, key: &Key, size: usize, serial_len: usize, base: u64) -> Vec<u8> {
+    let entry = seq(&[&der(0x02, &vec![1; serial_len]), &der(0x17, THIS_UPDATE)]).len();
+    let numbers: Vec<Vec<u8>> = (0..(size - 512) as u64 / entry as u64)
+        .map(|n| {
+            let mut serial = vec![0x01; serial_len];
+            let bytes = (base + n).to_be_bytes();
+            let tail = serial_len.min(8);
+            serial[serial_len - tail..].copy_from_slice(&bytes[8 - tail..]);
+            serial
+        })
+        .collect();
+    let refs: Vec<&[u8]> = numbers.iter().map(Vec::as_slice).collect();
+    crl(issuer, key, FRESH, &refs)
+}
+
+#[test]
+fn the_construction_is_measured_whole() {
+    // Mesure écrite dans le README et `revocation.rs` ; les bornes ici sont
+    // ces chiffres arrondis : une mise à jour de `rustls-webpki` qui les
+    // dépasse fait échouer l'essai, et la doc est à refaire.
+    let key = Key::new();
+    let served = valid();
+    // (cas, listes, taille de chacune, octets d'un numéro, bornes du gardé
+    // et du plus haut, en fois la taille des listes).
+    let cases: [(&str, usize, usize, usize, f64, f64); 4] = [
+        ("128 Kio, numéros de 16 octets", 1, 128 << 10, 16, 4.8, 8.5),
+        ("128 Kio, numéros de 3 octets", 1, 128 << 10, 3, 5.5, 12.5),
+        ("4 Mio, numéros de 16 octets", 4, MAX_CRL_LEN, 16, 4.8, 6.5),
+        ("4 Mio, numéros de 3 octets", 4, MAX_CRL_LEN, 3, 5.5, 8.0),
+    ];
+    for (what, count, size, serial_len, kept_bound, peak_bound) in cases {
+        let crls: Vec<Vec<u8>> = (0..count)
+            .map(|i| {
+                crl_of_serials(
+                    &format!("Autorite {i}"),
+                    &key,
+                    size,
+                    serial_len,
+                    (i as u64) << 32,
+                )
+            })
+            .collect();
+        let bytes: usize = crls.iter().map(Vec::len).sum();
+        let (kept, peak, adding) = construction_cost(roots_of(&served), &crls);
+        let kept_ratio = kept as f64 / bytes as f64;
+        let peak_ratio = peak as f64 / bytes as f64;
+        println!(
+            "MESURE {what} : {bytes} octets de listes ; gardé {kept} ({kept_ratio:.2}×), \
+             plus haut {peak} ({peak_ratio:.2}×), dont pendant les add {adding} ({:.2}×)",
+            adding as f64 / bytes as f64
+        );
+        assert!(kept_ratio <= kept_bound, "{what} : gardé {kept_ratio:.2}×");
+        assert!(
+            peak_ratio <= peak_bound,
+            "{what} : plus haut {peak_ratio:.2}×"
+        );
+    }
+}
+
+/// Un tuyau entre deux fils, réservé d'avance : y écrire n'alloue pas tant
+/// qu'il tient, et chaque fil ne libère que ce qu'il a alloué lui-même.
+type Pipe = Arc<Mutex<Vec<u8>>>;
+
+/// Le coût au tas, du côté du client seul, d'une session complète : la
+/// poignée de main sous `client`, la page reçue, la session gardée ouverte.
+/// (gardé session ouverte, plus haut, gardé après la fin de la session).
+fn session_cost(served: &Pki, client: Arc<ClientConfig>) -> (usize, usize, usize, TlsState) {
+    const ROUNDS: usize = 8;
+    let to_server: Pipe = Arc::new(Mutex::new(Vec::with_capacity(1 << 20)));
+    let to_client: Pipe = Arc::new(Mutex::new(Vec::with_capacity(1 << 20)));
+    let turn = Arc::new(std::sync::Barrier::new(2));
+    let server_side = {
+        let (to_server, to_client, turn) = (to_server.clone(), to_client.clone(), turn.clone());
+        let mut server = ServerConnection::new(server_config(served)).unwrap();
+        std::thread::spawn(move || {
+            server.writer().write_all(BODY.as_bytes()).unwrap();
+            for _ in 0..ROUNDS {
+                turn.wait();
+                {
+                    let mut input = to_server.lock().unwrap();
+                    let mut slice = &input[..];
+                    while !slice.is_empty() {
+                        if server.read_tls(&mut slice).is_err()
+                            || server.process_new_packets().is_err()
+                        {
+                            break;
+                        }
+                    }
+                    input.clear();
+                }
+                let mut sink = [0u8; 256];
+                while matches!(server.reader().read(&mut sink), Ok(n) if n > 0) {}
+                let mut back = Vec::new();
+                while server.wants_write() {
+                    if server.write_tls(&mut back).is_err() {
+                        break;
+                    }
+                }
+                to_client.lock().unwrap().extend_from_slice(&back);
+                turn.wait();
+            }
+        })
+    };
+    let start = counting::start();
+    let mut session = TlsSession::new(client, "site.test").unwrap();
+    session.write(b"GET / HTTP/1.1\r\n\r\n");
+    let mut page = [0u8; 256];
+    for _ in 0..ROUNDS {
+        let sent = session.take_outgoing();
+        to_server.lock().unwrap().extend_from_slice(&sent);
+        drop(sent);
+        turn.wait();
+        turn.wait();
+        {
+            let mut input = to_client.lock().unwrap();
+            session.received(&input);
+            input.clear();
+        }
+        while session.read(&mut page) > 0 {}
+    }
+    let state = session.state();
+    let (open, peak) = counting::since(start);
+    drop(session);
+    let (after, _) = counting::since(start);
+    server_side.join().unwrap();
+    (open, peak, after, state)
+}
+
+#[test]
+fn a_strict_session_is_measured() {
+    // Racine → intermédiaire → site.test, une liste pour chaque émetteur,
+    // politique stricte : toute la chaîne jugée.
+    let (served, middle) = pki_with_intermediate();
+    let crls = [
+        crl(AUTHORITY, &middle.root_key, FRESH, &[&serial()]),
+        crl_of(&served, &[&serial()]),
+    ];
+    let strict = config_revoking(&served, RevocationPolicy::Strict, &crls);
+    let (open, peak, after, state) = session_cost(&served, strict);
+    assert_eq!(state, TlsState::Open);
+    println!("MESURE session stricte : gardé ouverte {open}, plus haut {peak}, après {after}");
+    // Témoin, sans listes.
+    let plain = config(roots_of(&served));
+    let (open_plain, peak_plain, _, state) = session_cost(&served, plain);
+    assert_eq!(state, TlsState::Open);
+    println!("MESURE session sans listes : gardé ouverte {open_plain}, plus haut {peak_plain}");
+    // Bornes écrites dans le README (chiffres arrondis au-dessus).
+    assert!(peak <= 32 << 10, "{peak}");
+    assert!(open <= 16 << 10, "{open}");
+    assert!(after <= 1 << 10, "{after}");
+}

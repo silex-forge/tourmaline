@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.9.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.9.1 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -190,11 +190,27 @@ raison ne dépend pas de l'ordre. Des listes découpées à des points de
 distribution différents sont permises. **Un seul refus fait échouer la configuration** : aucune
 liste n'est écartée en silence, aucun émetteur ne devient « sans liste ».
 
-**Mémoire, mesurée** (`tests/memoire.rs`, sur l'hôte) : analysées, les
-listes tiennent environ 190 à 200 octets par entrée révoquée ; 4 Mio de
-listes (la borne) tiennent 34,8 Mio aux plus petites entrées (8,7 fois le
-DER) et 23,1 Mio aux numéros de 16 octets (5,8 fois). L'appelant ne donne
-que ce que son tas tient, à raison d'environ 9 fois la taille des listes.
+**Mémoire, mesurée** par un allocateur qui compte (essais
+`the_construction_is_measured_whole` et `a_strict_session_is_measured`,
+sur l'hôte), en fois la taille DER des listes :
+
+| Listes données | Gardé (configuration faite) | Plus haut (`add` + `client_config_with_revocation`) |
+|---|---|---|
+| une de 128 Kio, numéros de 16 octets | 4,33 × | 8,06 × |
+| une de 128 Kio, numéros de 3 octets (entrées minimales) | 5,08 × | 11,67 × |
+| quatre d'1 Mio, numéros de 16 octets | 4,27 × | 5,96 × |
+| quatre d'1 Mio, numéros de 3 octets | 5,01 × | 7,42 × |
+
+Le gardé est l'arbre de numéros de `rustls-webpki`. Le pic vient de son
+analyse (`to_owned`) : un `Vec` de toutes les entrées lues, qui double en
+grandissant, tenu en même temps que l'arbre qu'il remplit, une liste à la
+fois, pendant que le DER de toutes est encore tenu. Règle pour l'appelant :
+prévoir environ **6 fois la taille de toutes les listes, plus 7 fois celle
+de la plus grande**. Une session stricte (racine, intermédiaire, une liste
+par émetteur), poignée de main et page comprises, coûte en plus au client
+21 Kio au plus haut et 7 Kio gardés session ouverte, rien après : autant
+que sans listes (le jugement des listes n'alloue presque rien, les
+tampons d'enregistrement de 16 Kio dominent).
 
 Limites écrites : la racine n'est pas jugée sur `cRLSign` (`rustls-webpki`
 ne garde pas l'usage de clé d'une ancre) ; deux listes du même émetteur

@@ -1,5 +1,38 @@
 # Journal des versions de Tourmaline
 
+## 0.9.1 — 2026-12-24 · « Le pic, compté »
+
+Suite du retour de l'assemblage : le « jusqu'à 8,7 fois » de la 0.9.0
+sous-estimait le pic (Silex mesure 10,6 fois pour une configuration
+entière). Aucun contrôle ni ordre de vérification ne change ; seules des
+mesures, des bornes d'essai et de la documentation.
+
+- **Mesure par un allocateur qui compte**, fil par fil, dans
+  `tests/https.rs` (seul `unsafe` du dépôt, en essai : `GlobalAlloc` est un
+  trait `unsafe`) ; elle remplace `tests/memoire.rs` (mémoire résidente,
+  qui ne voyait ni le pic exact ni la construction entière).
+- **Construction entière** (`add` puis `client_config_with_revocation`),
+  en fois la taille des listes : une liste de 128 Kio, gardé 4,33 et plus
+  haut 8,06 (numéros de 16 octets), 5,08 et 11,67 (entrées minimales) ;
+  quatre listes d'1 Mio, 4,27 et 5,96 (16 octets), 5,01 et 7,42 (3 octets).
+  Règle écrite pour l'appelant : 6 fois le total plus 7 fois la plus
+  grande liste.
+- **D'où vient le pic** : de l'analyse de `rustls-webpki` (`to_owned`), qui
+  remplit en doublant un `Vec` de toutes les entrées en même temps que
+  l'arbre gardé, pendant que le DER de toutes les listes est tenu. Ni copie
+  en trop dans Tourmaline, ni `Vec` à nous qui double ; l'analyse est faite
+  deux fois (forme à l'entrée, puis par `rustls`), mais l'une après
+  l'autre, et c'est la seconde qui fixe le pic. Non réduit : il faudrait
+  remplacer le vérificateur de `rustls` (`WebPkiServerVerifier::new` n'est
+  pas public) ; limite écrite dans la revue.
+- **Session TLS mesurée** : une poignée de main stricte (racine,
+  intermédiaire, une liste par émetteur) et la page coûtent au client
+  21 Kio au plus haut, 7 Kio session ouverte, rien après ; autant sans
+  listes.
+- Bornes des deux essais : les chiffres mesurés arrondis au-dessus ; README,
+  commentaire de `MAX_CRLS_TOTAL` et revue
+  `docs/audit/2026-12-23-revocation.md` à jour.
+
 ## 0.9.0 — 2026-12-23 · « Révocation durcie »
 
 Suite de la relecture indépendante de la révocation de la 0.8.0 ; tous les
