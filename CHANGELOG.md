@@ -1,5 +1,140 @@
 # Journal des versions de Tourmaline
 
+## 0.14.0 — 2026-12-24 · « Le silence aux portes fermées »
+
+Filtre de ce qui entre, **avant** `smoltcp`, dans `tourmaline-stack` :
+jalon H3 de la conception du pare-feu (§ 2.7). **Sujet sensible** (ce que
+la machine révèle à qui la sonde) : à relire. Changement de comportement
+visible sur le fil : version mineure.
+
+**Rien de cette version n'a tourné sous Silex**, ni sous QEMU ni sur
+matériel : le filtre est essayé sur l'hôte, dans le réseau simulé.
+`tourmaline-policy` et `tourmaline-sockets` ne sont encore branchées à
+aucun service.
+
+- **Constat vérifié par essai, rouge avant le filtre** : à un `SYN` vers
+  une porte fermée, à un datagramme UDP sans destinataire, à un paquet
+  d'un protocole inconnu, la pile réagissait (question ARP pour joindre
+  l'expéditeur, puis `RST` ou ICMP « inatteignable ») : un balayage
+  apprenait que la machine existe et ce qu'elle n'écoute pas.
+- **Filtre** (`filter`, fonction pure de la trame et de ce que la pile a
+  ouvert, jugée dans `IpLayer::deliver`, sans allocation tant que la
+  trame n'est pas admise) — une trame n'est gardée que si elle nous est
+  adressée (notre adresse matérielle ; la diffusion pour l'ARP et le DHCP
+  seulement) et si elle est : un segment TCP d'une connexion connue
+  (adresse et port du pair, port local, de la demande de connexion à la
+  restitution de la place), vers notre adresse ; la réponse du DHCP (du
+  port 67 vers le port 68) ; la réponse à une question DNS en cours (du
+  port 53 d'un serveur du bail, vers le port de la question, à notre
+  adresse) ; une question ARP sur notre adresse ; la réponse ARP,
+  adressée à nous seuls, à une question que la pile a posée depuis trois
+  secondes au plus (`ARP_ANSWER_MS`), une réponse par question. Tout le
+  reste est jeté sans réponse : ICMP en entier, autres protocoles,
+  fragments IPv4, IPv6, trames tronquées, d'une autre version ou pour un
+  autre.
+- **`Stack::refused_frames`** : ce que le filtre a jeté.
+- **L'ordre tenu par les types** : la file de la pile ne contient que des
+  `filter::Passed`, que seul le filtre construit ; `smoltcp` ne reçoit
+  rien d'autre.
+- **L'écho ICMP** restait déjà sans réponse (`smoltcp` est construit sans
+  `auto-icmp-echo-reply`) : c'est figé par un essai, et le filtre le
+  jette quoi qu'il arrive.
+- **Essais** : neuf scénarios dans le réseau simulé — `SYN` de la
+  passerelle et d'un inconnu, datagramme vers une porte fermée,
+  datagramme vers le port 68, écho, protocole inconnu, balayage des 256
+  protocoles et de 132 couples de ports en TCP et en UDP (le client
+  n'émet **aucune** trame, pas même de l'ARP), réponse ARP jamais
+  demandée (la passerelle ne bouge pas), ARP pour d'autres (jeté et
+  compté), réponse DNS noyée par des inconnus (elle arrive) ; dix essais
+  du filtre seul (destinataire, ARP, questions notées et bornées,
+  triplet TCP, pair et ports UDP, DHCP avant le bail, fragments et
+  paquets abîmés, ICMP) dont une propriété à graine fixe — 200 000 trames
+  abîmées sans panique, rien ne passe qu'une question ARP sur notre
+  adresse quand rien n'est ouvert, et ce qui passe nous est adressé. Les
+  essais existants (DHCP, DNS, TCP dans les deux sens, refus d'une
+  connexion par `RST` du pair) passent inchangés. Miri.
+- Simulateur : `Lan::inject_ipv4` (un paquet IPv4 quelconque vers le
+  client), `Lan::inject_arp` (une trame ARP forgée).
+- **Suites de la relecture indépendante** (tout traité, dans cette
+  version même ; chaque essai vu rouge avant son correctif) :
+  - *F1* — **la promesse de la version était fausse sur un port** : un
+    datagramme vers le port 68 venu d'un autre port que 67 passait le
+    filtre et recevait un ICMP « port inatteignable ». Un seul paquet
+    révélait la machine. Le port du pair est jugé ; essai du port 68
+    depuis la passerelle et un inconnu, et balayage de tous les
+    protocoles.
+  - *F2* — les réponses DNS n'étaient pas filtrées par leur source : qui
+    devinait le port d'une question remplissait sa prise (quatre
+    datagrammes) et faisait perdre la vraie réponse. `Bound` porte le
+    port local, le port du pair et les pairs admis.
+  - *F3* — l'ARP passait sans tri : une réponse jamais demandée donnait à
+    la passerelle l'adresse matérielle d'un menteur, et l'ARP destiné à
+    d'autres remplissait la file. Tri par cible, réponses seulement aux
+    questions posées (notées à l'émission, `Asked`).
+  - *F4* — adresse matérielle et adresse IP de destination jugées.
+  - *F5* — jugement à `deliver`, usage à `poll` : dit (seul un pair que
+    nous avions joint peut voir un `RST`).
+  - *F6* — `cited` n'exigeait pas notre adresse comme source citée ;
+    `smoltcp` 0.14 ne fait rien des erreurs ICMP : elles sont toutes
+    jetées, et le code qui les lisait est ôté.
+  - *F7* — deux vecteurs alloués par trame : plus aucun.
+  - *F8* — refus comptés.
+  - Chaque règle du filtre et de son branchement a été ôtée ou faussée
+    à la main : 33 mutations, toutes vues rouges ; une trente-quatrième
+    a survécu (la table des questions ARP vidée à l'arrêt) et le code
+    qu'elle visait, inutile, est ôté — une question vieille de trois
+    secondes n'attend plus rien. La campagne `cargo mutants` d'avant la
+    relecture (48 mutants) n'a pas été rejouée sur ce code.
+  - *Seconde relecture* (tout traité ici) :
+    - *N3* — pendant le bail, un ACK DHCP forgé changeait le serveur DNS
+      et un NAK forgé retirait l'adresse (TCP coupé) : `smoltcp` ne
+      compare pas le serveur d'un message reçu pendant le bail, et le
+      filtre laissait entrer tout ce qui venait du port 67. **Fermé sans
+      toucher à `smoltcp`** : le filtre note les messages DHCP que la
+      pile émet (comme ses questions ARP) et n'admet une réponse que dix
+      secondes après (`DHCP_ANSWER_MS`), de n'importe qui si la demande
+      partait en diffusion, de son destinataire seul sinon. Essais : les
+      deux attaques dans le réseau simulé (vues rouges : TCP coupé par
+      le NAK), le renouvellement d'un bail de 20 s à travers le filtre,
+      la règle au filtre. **L'option 54 n'est pas lue** : qui forge
+      l'adresse du serveur écrit aussi son identifiant, et `smoltcp` ne
+      s'en sert pas pendant le bail ; la lire n'ajoutait que des octets
+      hostiles à analyser. **Ce qui reste** : un serveur menteur quand
+      la pile demande en diffusion ; dix secondes après l'échange du
+      début pour un voisin qui l'a vu ; 32 bits à deviner pendant un
+      renouvellement.
+    - *N11 (F8)* — `refused_frames` comptait aussi la diffusion des
+      autres : `Stack::refused_frames_for_us` compte à part ce qui était
+      envoyé à l'adresse matérielle de la carte.
+    - *N12* — dit au README : pas de découverte du MTU de chemin (DF
+      toujours posé, ICMP « trop grand » jamais lu), une connexion peut
+      pendre sur un chemin à petit MTU ; le MSS n'est pas abaissé, et
+      pourquoi.
+    - Mutation survivante tuée : le filtre jugé à l'heure 0 (une réponse
+      ARP admise sans limite de temps) —
+      `an_arp_reply_that_comes_too_late_is_not_taken`, dans le réseau
+      simulé, et les essais du DHCP. Douze mutations à la main sur ce
+      tour.
+- **Ce que cette version ne fait pas**, et que la conception demande pour
+  la suite : l'écoute TCP (une écoute de profondeur *n* faite de *n*
+  prises), donc l'entrée d'un `SYN` vers un port écouté selon la portée
+  et le taux ; `MAX_TCP` réglable (il reste à 4) ; les prises UDP
+  prêtées. Le filtre n'a aujourd'hui rien à laisser entrer qui n'ait été
+  demandé : ces points viendront avec l'API d'écoute, et
+  `tourmaline-policy` (`Engine::inbound`) y jugera portée et taux.
+- **Limites dites** : la machine répond à l'ARP sur son adresse (un
+  voisin du lien sait qu'elle existe) ; **une question ARP forgée
+  empoisonne encore** le cache de voisins (`smoltcp` apprend l'adresse de
+  qui l'interroge), et qui répond avant le vrai destinataire à une
+  question en cours est cru — TLS et SSH sont la défense ; un serveur
+  DHCP menteur du lien local est cru quand la pile demande en diffusion
+  (voir N3) ; le filtre ne juge pas les sommes
+  de contrôle (la pile le fait ensuite) ; une erreur ICMP n'abrège aucune
+  attente (c'était déjà le cas) ; une connexion dont la place vient
+  d'être rendue ne répond plus aux segments tardifs du pair (silence au
+  lieu de `RST`) ; une question DNS en vol quand le bail change de
+  serveurs perd sa réponse.
+
 ## 0.13.0 — 2026-12-24 · « Une trame, une écriture »
 
 Nouvelle crate **`tourmaline-sockets`** : le protocole des prises réseau

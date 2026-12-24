@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.13.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.14.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -23,7 +23,7 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 (TLS n'est pas encore branché dans l'assemblage).
 
 **Ce qui n'a pas encore tourné sous Silex** : l'assemblage publié emploie
-Tourmaline 0.9.1. Rien des versions 0.10.0 à 0.13.0 n'a tourné sous Silex,
+Tourmaline 0.9.1. Rien des versions 0.10.0 à 0.14.0 n'a tourné sous Silex,
 ni sous QEMU ni sur matériel : tout y est essayé sur l'hôte, dans le
 réseau simulé. `tourmaline-policy` et `tourmaline-sockets` ne sont encore
 branchées à aucun service : aucun geste d'aucune application n'est jugé
@@ -103,6 +103,59 @@ par la première, aucune trame n'est portée par la seconde aujourd'hui.
   alias, 8 adresses. Huit questions au plus à la fois ; aucune ne tient
   sa place sans fin : `Stack::forget_query` l'annule, et une réponse que
   personne ne lit est oubliée après 30 s (`DNS_UNREAD_MS`).
+- **Ce qui entre sans avoir été demandé est jeté sans réponse** (0.14.0),
+  avant `smoltcp`. Une trame n'atteint la pile que si elle nous est
+  adressée (notre adresse matérielle ; la diffusion pour l'ARP et le DHCP
+  seulement) et si elle est :
+  - un segment d'une connexion TCP connue (adresse et port du pair, port
+    local), vers notre adresse ;
+  - la réponse du DHCP : du port 67 vers le port 68, **dans les dix
+    secondes qui suivent un message DHCP de la pile**, de n'importe qui
+    s'il partait en diffusion, du serveur du bail seulement s'il lui
+    était adressé (renouvellement) ;
+  - la réponse à une question DNS en cours : du port 53 d'un serveur du
+    bail, vers le port de la question ;
+  - une question ARP sur notre adresse, ou la réponse ARP à une question
+    que la pile vient de poser (une réponse par question, dans les trois
+    secondes).
+
+  Un `SYN` vers une porte fermée ne reçoit plus de `RST`, un datagramme
+  sans destinataire plus d'ICMP « port inatteignable » — le port 68
+  compris —, un protocole inconnu plus d'ICMP « protocole inatteignable » ;
+  ICMP n'entre pas du tout (ni écho, ni erreurs : `smoltcp` n'en fait
+  rien). Fragments IPv4 jetés (leurs ports ne se lisent pas).
+  `Stack::refused_frames` compte ce qui est jeté : un balayage est muet
+  sur le fil, pas pour l'utilisateur. Ce total compte aussi la diffusion
+  ordinaire d'un réseau (questions ARP pour d'autres, annonces) ;
+  `Stack::refused_frames_for_us` ne compte que les trames envoyées à
+  l'adresse matérielle de la carte — celles qui visaient la machine.
+
+  **Pas de découverte du MTU de chemin.** `smoltcp` émet tout paquet avec
+  l'interdiction de fragmenter et ne lit pas l'erreur ICMP « trop grand »
+  (que ce filtre jette de toute façon) ; le MSS annoncé est celui d'un
+  lien à 1 500 octets (1 460). Sur un chemin au MTU plus petit (PPPoE,
+  tunnel) qui ne réduit pas lui-même le MSS des `SYN`, une connexion
+  s'établit puis **pend** dès qu'un segment plein part ou arrive, jusqu'à
+  l'échéance de l'appelant. Le MSS n'est pas abaissé ici : il se déduit
+  du MTU de la carte, que les datagrammes de 1 472 octets des prises
+  supposent à 1 500 — c'est un réglage à faire avec l'assemblage.
+
+  **Ce que cela ne cache pas.** Un balayage de ports par IP n'apprend plus
+  rien, mais la machine **répond à l'ARP** sur son adresse : tout voisin
+  du lien local sait qu'elle existe. **L'ARP reste falsifiable** : une
+  réponse jamais demandée ne déplace plus la passerelle, mais une
+  *question* forgée au nom de la passerelle le fait encore (`smoltcp`
+  apprend l'adresse de qui l'interroge), et qui répond le premier à une
+  vraie question est cru. **Le DHCP** : un serveur menteur du lien local
+  est cru chaque fois que la pile demande en diffusion (au début, et si
+  le serveur du bail ne répond plus) ; dans les dix secondes qui suivent
+  l'échange du début, un voisin qui l'a vu peut encore forger un ACK (un
+  autre serveur DNS) ou un NAK (l'adresse retirée, TCP coupé). Hors de
+  ces fenêtres, pendant le bail, plus rien du port 67 n'entre ; pendant
+  un renouvellement, il faudrait deviner en dix secondes un identifiant
+  de 32 bits envoyé au seul serveur. La défense contre un voisin hostile est au-dessus : TLS et SSH
+  refusent un pair qui n'est pas le bon. Pas encore d'écoute TCP : rien
+  n'a donc de raison d'entrer sans avoir été demandé.
 - **TCP** : client TCP (`tcp_connect`, `tcp_send`, `tcp_recv`,
   `tcp_close`, `tcp_abort`) ; quatre connexions au plus, tampons de 16 Kio
   chacune ; port local et numéro de séquence initial tirés de l'entropie de
@@ -414,7 +467,7 @@ exacte (40 000 paires jugées aux bords), un réglage n'accorde jamais plus,
 une entrée large le reste dans toute liste.
 
 Non couvert : IPv6 ; les prises elles-mêmes (`tourmaline-sockets`) ; le
-filtre de ce qui entre avant la pile (à venir) — ce moteur dit seulement
+filtre de ce qui entre avant la pile (`tourmaline-stack`) — ce moteur dit seulement
 si une arrivée est permise.
 
 ## Prises par capacité (`tourmaline-sockets`, 0.13.0)

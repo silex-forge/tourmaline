@@ -188,6 +188,46 @@ impl Lan {
         );
     }
 
+    /// Injecte vers le client un paquet IPv4 quelconque venu de `src` : de
+    /// quoi jouer les inconnus (`SYN` vers une porte fermée, écho,
+    /// protocole inconnu). `payload` est donné tel quel, sommes comprises.
+    pub fn inject_ipv4(&mut self, client: [u8; 6], src: Ipv4Addr, protocol: u8, payload: &[u8]) {
+        let ip = Ipv4Repr {
+            src_addr: src,
+            dst_addr: self.config.client,
+            next_header: IpProtocol::from(protocol),
+            payload_len: payload.len(),
+            hop_limit: 64,
+        };
+        let mut body = vec![0; IPV4_HEADER.saturating_add(payload.len())];
+        let mut packet = Ipv4Packet::new_unchecked(&mut body[..]);
+        ip.emit(&mut packet, &ChecksumCapabilities::default());
+        packet.payload_mut().copy_from_slice(payload);
+        self.send(EthernetAddress(client), EthernetProtocol::Ipv4, &body);
+    }
+
+    /// Injecte vers le client une trame ARP forgée : `operation` (1 pour
+    /// une question, 2 pour une réponse), de `sender` (adresse matérielle
+    /// et adresse IP annoncées) pour la cible `target`.
+    pub fn inject_arp(
+        &mut self,
+        client: [u8; 6],
+        operation: u16,
+        sender: ([u8; 6], Ipv4Addr),
+        target: Ipv4Addr,
+    ) {
+        let arp = ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::from(operation),
+            source_hardware_addr: EthernetAddress(sender.0),
+            source_protocol_addr: sender.1,
+            target_hardware_addr: EthernetAddress(client),
+            target_protocol_addr: target,
+        };
+        let mut body = vec![0; arp.buffer_len()];
+        arp.emit(&mut ArpPacket::new_unchecked(&mut body[..]));
+        self.send(EthernetAddress(client), EthernetProtocol::Arp, &body);
+    }
+
     /// Une trame envoyée par le client.
     pub fn handle(&mut self, frame: &[u8]) {
         if self.captured.len() >= CAPTURED {

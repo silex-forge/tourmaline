@@ -17,7 +17,18 @@
 //!   [`TCP_BUFFER`] octets dans chaque sens, port local et numéro de
 //!   séquence tirés de la même entropie, délais bornés (module `tcp`) ;
 //! - les trames viennent du gestionnaire ([`IpLayer::deliver`]) et partent
-//!   par le pilote de lien qu'il prête à chaque [`IpLayer::poll`].
+//!   par le pilote de lien qu'il prête à chaque [`IpLayer::poll`] ;
+//! - **ce que personne n'a demandé est jeté sans réponse**, avant
+//!   `smoltcp` (module `filter`) : une trame n'atteint la pile que si elle
+//!   nous est adressée et si elle est un segment d'une connexion TCP
+//!   connue, la réponse du DHCP (du port 67 vers le port 68), la réponse
+//!   d'un serveur DNS du bail à une question en cours, une question ARP
+//!   sur notre adresse ou la réponse ARP à une question que nous venons
+//!   de poser. Ni `RST` pour une porte fermée, ni ICMP « inatteignable »,
+//!   ni réponse à l'écho ; ICMP n'entre pas du tout.
+//!   [`Stack::refused_frames`] compte ce qui est jeté. Ce qui reste
+//!   possible sur le lien local (question ARP forgée, serveur DHCP
+//!   menteur) est dit au module `filter` et au README.
 //!
 //! Remplacer `smoltcp` ne toucherait que cette crate.
 #![no_std]
@@ -26,6 +37,7 @@
 extern crate alloc;
 
 mod dns;
+mod filter;
 mod tcp;
 
 pub use dns::MAX_ADDRESSES;
@@ -162,7 +174,16 @@ pub struct Stack {
     dns_servers: Vec<Ipv4Addr>,
     queries: Vec<Option<Query>>,
     serial: u64,
-    received: VecDeque<Vec<u8>>,
+    /// Notre adresse, tant que le bail tient.
+    address: Option<Ipv4Addr>,
+    /// Les trames admises par le filtre, pas encore traitées.
+    received: VecDeque<filter::Passed>,
+    /// Les questions ARP en cours, notées à l'émission.
+    asked: filter::Asked,
+    /// Trames jetées par le filtre.
+    refused: u64,
+    /// Parmi elles, celles qui visaient notre adresse matérielle.
+    refused_ours: u64,
     active: bool,
     configured: bool,
     tcp: Vec<Option<tcp::Slot>>,
@@ -187,7 +208,11 @@ impl Stack {
             dns_servers: Vec::new(),
             queries: (0..MAX_QUERIES).map(|_| None).collect(),
             serial: 0,
+            address: None,
             received: VecDeque::new(),
+            asked: filter::Asked::default(),
+            refused: 0,
+            refused_ours: 0,
             active: false,
             configured: false,
             tcp: (0..MAX_TCP).map(|_| None).collect(),
@@ -204,6 +229,25 @@ impl Stack {
     #[must_use]
     pub fn pending_frames(&self) -> usize {
         self.received.len()
+    }
+
+    /// Trames jetées par le filtre de ce qui entre, depuis la création :
+    /// ce que personne n'avait demandé. Un balayage est muet sur le fil ;
+    /// ce compteur est ce que l'utilisateur peut en voir. (Les trames
+    /// perdues parce que la file est pleine ou la pile arrêtée n'y sont
+    /// pas.)
+    #[must_use]
+    pub const fn refused_frames(&self) -> u64 {
+        self.refused
+    }
+
+    /// Parmi [`Self::refused_frames`], les trames envoyées à l'adresse
+    /// matérielle de **cette** carte : quelqu'un visait la machine. Le
+    /// reste est la diffusion d'un réseau ordinaire (questions ARP pour
+    /// d'autres, annonces), qui gonfle le total sans rien dire.
+    #[must_use]
+    pub const fn refused_frames_for_us(&self) -> u64 {
+        self.refused_ours
     }
 
     /// Commence la résolution de `name` (enregistrements A). La question
@@ -385,6 +429,7 @@ impl Stack {
             iface.routes_mut().remove_default_ipv4_route();
         }
         self.dns_servers.clear();
+        self.address = None;
         self.configured = false;
     }
 
@@ -403,6 +448,7 @@ impl Stack {
             }
         }
         self.dns_servers = config.dns_servers.iter().copied().collect();
+        self.address = Some(config.address.address());
         self.configured = true;
         to_config(config.address, config.router, &config.dns_servers)
     }
@@ -421,6 +467,50 @@ fn smol_instant(now: Instant) -> SmolInstant {
     SmolInstant::from_millis(i64::try_from(now.millis()).unwrap_or(i64::MAX))
 }
 
+/// Datagrammes attendus, au plus : le DHCP et une réponse par question.
+const UDP_BOUNDS: usize = 1 + MAX_QUERIES;
+
+impl Stack {
+    /// Rend `frame` admise si elle est de ce que la pile attend à cet
+    /// instant : ses connexions TCP (de la demande à la fermeture), les
+    /// réponses du DHCP et de ses questions DNS, l'ARP qui la concerne.
+    /// Sans allocation tant que la trame n'est pas admise.
+    fn pass(&self, frame: &[u8]) -> Option<filter::Passed> {
+        let mut tcp = [None; MAX_TCP];
+        for (slot, flow) in tcp.iter_mut().zip(self.tcp_flows()) {
+            *slot = Some(flow);
+        }
+        let dhcp = filter::Bound {
+            local_port: filter::DHCP_CLIENT_PORT,
+            remote_port: filter::DHCP_SERVER_PORT,
+            peers: filter::Peers::Unknown,
+        };
+        let answers = self
+            .queries
+            .iter()
+            .flatten()
+            .filter_map(|query| query.socket)
+            .map(|handle| filter::Bound {
+                local_port: self.sockets.get::<udp::Socket>(handle).endpoint().port,
+                remote_port: DNS_PORT,
+                peers: filter::Peers::Among(&self.dns_servers),
+            });
+        let mut udp = [None; UDP_BOUNDS];
+        for (slot, bound) in udp.iter_mut().zip(core::iter::once(dhcp).chain(answers)) {
+            *slot = Some(bound);
+        }
+        filter::Known {
+            mac: self.mac.0,
+            address: self.address,
+            now_ms: self.now.millis(),
+            tcp: &tcp,
+            udp: &udp,
+            asked: &self.asked,
+        }
+        .pass(frame)
+    }
+}
+
 impl IpLayer for Stack {
     fn start(&mut self, _now: Instant) {
         self.stop();
@@ -437,8 +527,22 @@ impl IpLayer for Stack {
     }
 
     fn deliver(&mut self, frame: &[u8]) {
-        if self.active && self.received.len() < MAX_PENDING_FRAMES && frame.len() <= MAX_FRAME {
-            self.received.push_back(frame.to_vec());
+        if !self.active || frame.len() > MAX_FRAME {
+            return;
+        }
+        let Some(passed) = self.pass(frame) else {
+            self.refused = self.refused.saturating_add(1);
+            if frame.first_chunk::<6>() == Some(&self.mac.0) {
+                self.refused_ours = self.refused_ours.saturating_add(1);
+            }
+            return;
+        };
+        if self.received.len() < MAX_PENDING_FRAMES {
+            if let Some(address) = passed.answers() {
+                // Une réponse par question : la suivante ne trouvera rien.
+                self.asked.answered(address);
+            }
+            self.received.push_back(passed);
         }
     }
 
@@ -450,6 +554,8 @@ impl IpLayer for Stack {
         let timestamp = smol_instant(now);
         let mut port = Port {
             received: &mut self.received,
+            asked: &mut self.asked,
+            now_ms: now.millis(),
             link: &mut *link,
         };
         let iface = self.iface.get_or_insert_with(|| {
@@ -489,6 +595,8 @@ impl IpLayer for Stack {
             // Partir aussitôt avec la nouvelle adresse (requêtes en attente).
             let mut port = Port {
                 received: &mut self.received,
+                asked: &mut self.asked,
+                now_ms: now.millis(),
                 link,
             };
             iface.poll(timestamp, &mut port, &mut self.sockets);
@@ -497,16 +605,21 @@ impl IpLayer for Stack {
     }
 }
 
-/// Le pilote de lien vu par `smoltcp` : trames reçues par le gestionnaire,
-/// trames émises par le pilote.
+/// Le pilote de lien vu par `smoltcp` : trames reçues par le gestionnaire
+/// et admises par le filtre, trames émises par le pilote.
 struct Port<'a> {
-    received: &'a mut VecDeque<Vec<u8>>,
+    received: &'a mut VecDeque<filter::Passed>,
+    asked: &'a mut filter::Asked,
+    now_ms: u64,
     link: &'a mut dyn Link,
 }
 
-struct Received(Vec<u8>);
+/// Une trame donnée à `smoltcp` : toujours une trame admise.
+struct Received(filter::Passed);
 
 struct Transmit<'a> {
+    asked: &'a mut filter::Asked,
+    now_ms: u64,
     link: &'a mut dyn Link,
 }
 
@@ -515,7 +628,7 @@ impl RxToken for Received {
     where
         F: FnOnce(&[u8]) -> R,
     {
-        f(&self.0)
+        f(self.0.bytes())
     }
 }
 
@@ -526,6 +639,9 @@ impl TxToken for Transmit<'_> {
     {
         let mut frame = vec![0; len];
         let result = f(&mut frame);
+        // Une question ARP ou un message DHCP qui part : sa réponse sera
+        // attendue.
+        self.asked.note(&frame, self.now_ms);
         // Une trame refusée par le pilote est perdue, comme sur le fil : TCP
         // et DHCP la renverront.
         let _ = self.link.transmit(&frame);
@@ -548,6 +664,8 @@ impl Device for Port<'_> {
         Some((
             Received(frame),
             Transmit {
+                asked: &mut *self.asked,
+                now_ms: self.now_ms,
                 link: &mut *self.link,
             },
         ))
@@ -555,6 +673,8 @@ impl Device for Port<'_> {
 
     fn transmit(&mut self, _: SmolInstant) -> Option<Self::TxToken<'_>> {
         Some(Transmit {
+            asked: &mut *self.asked,
+            now_ms: self.now_ms,
             link: &mut *self.link,
         })
     }

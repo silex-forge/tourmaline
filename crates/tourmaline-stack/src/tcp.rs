@@ -132,6 +132,30 @@ pub enum TcpError {
 }
 
 impl Stack {
+    /// Les connexions connues, pour le filtre de ce qui entre : de la
+    /// demande de connexion jusqu'à ce que l'emplacement soit rendu.
+    pub(crate) fn tcp_flows(&self) -> impl Iterator<Item = crate::filter::Flow> + '_ {
+        self.tcp.iter().flatten().filter_map(|slot| {
+            match self
+                .sockets
+                .get::<tcp::Socket>(slot.handle)
+                .remote_endpoint()
+            {
+                Some(IpEndpoint {
+                    addr: IpAddress::Ipv4(remote),
+                    port: remote_port,
+                }) => Some(crate::filter::Flow {
+                    local_port: slot.port,
+                    remote,
+                    remote_port,
+                }),
+                _ => None,
+            }
+        })
+    }
+}
+
+impl Stack {
     /// Ouvre une connexion vers `address`:`port`.
     ///
     /// # Errors

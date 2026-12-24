@@ -145,6 +145,13 @@ fn lease_lost_when_the_server_stops_renewing_then_regained() {
         m.status().phase == Phase::Addressing
     });
     assert_eq!(manager.status().address, None);
+    // L'adresse perdue n'est plus la nôtre pour le filtre : une question
+    // ARP sur elle est jetée, comme toute autre.
+    let refused = manager.ip_mut().refused_frames();
+    let lost = LanConfig::default().client;
+    handle.lan_mut(|lan| lan.inject_arp(MAC.0, 1, ([2, 0, 0, 0, 0, 0x66], GATEWAY), lost));
+    let now = run_for(&mut manager, now, 50);
+    assert_eq!(manager.ip_mut().refused_frames(), refused + 1);
     handle.lan_mut(|lan| lan.set_dhcp(true));
     run_until(&mut manager, now, now + 30_000, |m| {
         m.status().phase == Phase::Connected
@@ -629,4 +636,442 @@ fn a_connection_the_peer_closed_gives_its_place_back_once_read() {
     assert_eq!(manager.ip_mut().tcp_state(tcp), TcpState::Closed);
     run_for(&mut manager, now, 10_000);
     assert_eq!(manager.ip_mut().tcp_in_use(), 0);
+}
+
+// --- Ce qui entre sans avoir été demandé : le silence (jalon H3) ---
+
+/// Somme de contrôle d'Internet (RFC 1071) de `parts` mis bout à bout.
+fn internet_checksum(parts: &[&[u8]]) -> [u8; 2] {
+    let bytes = parts.concat();
+    let mut sum = 0_u32;
+    for pair in bytes.chunks(2) {
+        sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+    }
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    (!(sum as u16)).to_be_bytes()
+}
+
+/// Un `SYN` de `src` vers le port `dst_port` du client, sommes justes.
+fn tcp_syn(src: Ipv4Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut segment = vec![0_u8; 20];
+    segment[0..2].copy_from_slice(&src_port.to_be_bytes());
+    segment[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    segment[4..8].copy_from_slice(&0x1000_0000_u32.to_be_bytes());
+    segment[12] = 0x50;
+    segment[13] = 0x02;
+    segment[14..16].copy_from_slice(&0x4000_u16.to_be_bytes());
+    let client = LanConfig::default().client;
+    let sum = internet_checksum(&[&src.octets(), &client.octets(), &[0, 6, 0, 20], &segment]);
+    segment[16..18].copy_from_slice(&sum);
+    segment
+}
+
+/// Une demande d'écho ICMP, somme juste.
+fn echo_request() -> Vec<u8> {
+    let mut message = [&[8, 0, 0, 0, 0x12, 0x34, 0, 1][..], b"silex"].concat();
+    let sum = internet_checksum(&[&message]);
+    message[2..4].copy_from_slice(&sum);
+    // Une somme fausse ferait jeter la demande : le silence ne prouverait
+    // rien.
+    assert_eq!(internet_checksum(&[&message]), [0, 0]);
+    message
+}
+
+const STRANGER: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 99);
+
+/// Ce que le client émet dans la demi-seconde qui suit l'arrivée d'un
+/// paquet IPv4 que personne n'a demandé. Le client est connecté et au
+/// repos : sans ce paquet, il n'émet rien.
+fn answers_to(src: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<Vec<u8>> {
+    let (mut manager, handle, now) = connected(Lan::new(LanConfig::default()));
+    let now = run_for(&mut manager, now, 200);
+    handle.lan_mut(Lan::captured);
+    let quiet = run_for(&mut manager, now, 500);
+    assert!(handle.lan_mut(Lan::captured).is_empty(), "au repos, rien");
+    handle.lan_mut(|lan| lan.inject_ipv4(MAC.0, src, protocol, payload));
+    run_for(&mut manager, quiet, 500);
+    handle.lan_mut(Lan::captured)
+}
+
+/// Dit les trames en peu de mots, pour le message d'échec.
+fn told(frames: &[Vec<u8>]) -> Vec<String> {
+    frames
+        .iter()
+        .map(|frame| match frame.get(12..14) {
+            Some([0x08, 0x06]) => String::from("ARP"),
+            Some([0x08, 0x00]) => format!("IPv4 protocole {}", frame.get(23).unwrap_or(&0)),
+            _ => String::from("autre"),
+        })
+        .collect()
+}
+
+#[test]
+fn a_syn_to_a_closed_port_is_met_with_silence() {
+    // Aujourd'hui `smoltcp` répond `RST` : un balayage de ports apprend
+    // que la machine existe et quelles portes sont fermées. La conception
+    // du pare-feu veut le silence. De la passerelle (adresse matérielle
+    // connue) comme d'un inconnu (pas même une question ARP).
+    for src in [GATEWAY, STRANGER] {
+        let answers = answers_to(src, 6, &tcp_syn(src, 40_000, 8080));
+        assert!(answers.is_empty(), "{src} : {:?}", told(&answers));
+    }
+}
+
+#[test]
+fn a_datagram_to_a_closed_port_is_met_with_silence() {
+    // Aujourd'hui : ICMP « port inatteignable ».
+    let datagram = {
+        let mut datagram = [
+            &40_000_u16.to_be_bytes()[..],
+            &9_999_u16.to_be_bytes(),
+            &[0, 12, 0, 0],
+            b"toc?",
+        ]
+        .concat();
+        let client = LanConfig::default().client;
+        let sum = internet_checksum(&[
+            &GATEWAY.octets(),
+            &client.octets(),
+            &[0, 17, 0, 12],
+            &datagram,
+        ]);
+        datagram[6..8].copy_from_slice(&sum);
+        datagram
+    };
+    let answers = answers_to(GATEWAY, 17, &datagram);
+    assert!(answers.is_empty(), "{:?}", told(&answers));
+}
+
+#[test]
+fn an_echo_request_is_met_with_silence() {
+    let answers = answers_to(GATEWAY, 1, &echo_request());
+    assert!(answers.is_empty(), "{:?}", told(&answers));
+}
+
+#[test]
+fn an_unknown_protocol_is_met_with_silence() {
+    // Aujourd'hui : ICMP « protocole inatteignable ».
+    let answers = answers_to(GATEWAY, 132, &[0; 16]);
+    assert!(answers.is_empty(), "{:?}", told(&answers));
+}
+
+/// Un datagramme UDP de `src` vers le client, somme juste.
+fn udp_datagram(src: Ipv4Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut datagram = [
+        &src_port.to_be_bytes()[..],
+        &dst_port.to_be_bytes(),
+        &[0, 12, 0, 0],
+        b"toc?",
+    ]
+    .concat();
+    let client = LanConfig::default().client;
+    let sum = internet_checksum(&[&src.octets(), &client.octets(), &[0, 17, 0, 12], &datagram]);
+    datagram[6..8].copy_from_slice(&sum);
+    datagram
+}
+
+#[test]
+fn a_datagram_to_the_dhcp_port_is_met_with_silence() {
+    // F1 : le port 68 est toujours lié ; un datagramme venu d'un autre
+    // port que 67 passait le filtre, `smoltcp` n'en faisait rien et
+    // répondait ICMP « port inatteignable » : un seul paquet révélait la
+    // machine.
+    for src in [GATEWAY, STRANGER] {
+        for from in [40_000, 53, 68] {
+            let answers = answers_to(src, 17, &udp_datagram(src, from, 68));
+            assert!(answers.is_empty(), "{src}:{from} : {:?}", told(&answers));
+        }
+        // Du port 67 : ce n'est pas du DHCP lisible, et rien ne répond.
+        let answers = answers_to(src, 17, &udp_datagram(src, 67, 68));
+        assert!(answers.is_empty(), "{src}:67 : {:?}", told(&answers));
+    }
+}
+
+#[test]
+fn nothing_unasked_is_answered_whatever_the_protocol_and_the_port() {
+    // Un balayage : les 256 protocoles IPv4, puis TCP et UDP vers des
+    // ports choisis (dont 67, 68 et 53) depuis des ports choisis, de la
+    // passerelle comme d'un inconnu. Le client n'émet pas une trame.
+    let (mut manager, handle, now) = connected(Lan::new(LanConfig::default()));
+    let mut now = run_for(&mut manager, now, 700);
+    handle.lan_mut(Lan::captured);
+    let mut sent = 0_u32;
+    for src in [GATEWAY, STRANGER] {
+        let mut packets: Vec<(u8, Vec<u8>)> = (0..=255)
+            .map(|protocol| (protocol, udp_datagram(src, 40_000, 68)))
+            .collect();
+        for to in [1, 22, 53, 67, 68, 69, 80, 443, 5353, 49_152, 65_535] {
+            for from in [1, 53, 67, 68, 443, 40_000] {
+                packets.push((17, udp_datagram(src, from, to)));
+                packets.push((6, tcp_syn(src, from, to)));
+            }
+        }
+        packets.push((1, echo_request()));
+        for batch in packets.chunks(16) {
+            handle.lan_mut(|lan| {
+                for (protocol, payload) in batch {
+                    lan.inject_ipv4(MAC.0, src, *protocol, payload);
+                }
+            });
+            sent += batch.len() as u32;
+            now = run_for(&mut manager, now, 20);
+        }
+    }
+    run_for(&mut manager, now, 1_500);
+    assert_eq!(sent, 2 * (256 + 11 * 6 * 2 + 1));
+    let answers = handle.lan_mut(Lan::captured);
+    assert!(answers.is_empty(), "{:?}", told(&answers));
+}
+
+const FORGED: [u8; 6] = [0x02, 0, 0, 0, 0, 0x66];
+
+/// L'adresse matérielle de destination du premier `SYN` de `frames`.
+fn syn_destination(frames: &[Vec<u8>]) -> [u8; 6] {
+    let syn = frames
+        .iter()
+        .find(|frame| frame.get(12..14) == Some(&[0x08, 0x00]) && frame.get(23) == Some(&6))
+        .expect("un SYN");
+    syn[0..6].try_into().unwrap()
+}
+
+#[test]
+fn an_arp_reply_nobody_asked_for_does_not_move_the_gateway() {
+    // F3 : une réponse ARP jamais demandée, adressée à nous, donnait à la
+    // passerelle l'adresse matérielle du menteur : le `SYN` suivant
+    // partait chez lui.
+    let config = LanConfig::default();
+    let (client, truth) = (config.client, config.server_mac);
+    let lan = Lan::new(config).with_tcp_service(7, Box::new(Echo));
+    let (mut manager, handle, now) = connected(lan);
+    let now = run_for(&mut manager, now, 200);
+    handle.lan_mut(|lan| {
+        lan.captured();
+        lan.inject_arp(MAC.0, 2, (FORGED, GATEWAY), client);
+    });
+    let now = run_for(&mut manager, now, 100);
+    let tcp = manager.ip_mut().tcp_connect(GATEWAY, 7).unwrap();
+    let now = run_until(&mut manager, now, now + 5_000, |m| {
+        m.ip_mut().tcp_state(tcp) == TcpState::Established
+    });
+    assert_eq!(syn_destination(&handle.lan_mut(Lan::captured)), truth);
+    // Connexion établie, la passerelle connue : une réponse de plus ne la
+    // déplace pas davantage.
+    handle.lan_mut(|lan| lan.inject_arp(MAC.0, 2, (FORGED, GATEWAY), client));
+    let now = run_for(&mut manager, now, 100);
+    let second = manager.ip_mut().tcp_connect(GATEWAY, 7).unwrap();
+    run_for(&mut manager, now, 300);
+    let _ = second;
+    assert_eq!(syn_destination(&handle.lan_mut(Lan::captured)), truth);
+}
+
+/// L'identifiant de transaction du dernier message DHCP du client dans
+/// `frames` : celui que tout voisin a vu passer en diffusion.
+fn last_dhcp_xid_in(frames: &[Vec<u8>]) -> Option<u32> {
+    ipv4_of(frames)
+        .into_iter()
+        .filter(|(protocol, body)| {
+            *protocol == 17 && body.len() >= 16 && body[2..4] == 67_u16.to_be_bytes()
+        })
+        .map(|(_, body)| u32::from_be_bytes([body[12], body[13], body[14], body[15]]))
+        .next_back()
+}
+
+/// Un message DHCP forgé au nom du serveur du bail : `kind` (5 pour ACK,
+/// 6 pour NAK), l'identifiant `xid`, et `dns` pour serveur DNS.
+fn dhcp_reply(kind: u8, xid: u32, dns: Ipv4Addr) -> Vec<u8> {
+    let client = LanConfig::default().client;
+    let mut body = vec![0_u8; 240];
+    body[0..3].copy_from_slice(&[2, 1, 6]);
+    body[4..8].copy_from_slice(&xid.to_be_bytes());
+    body[16..20].copy_from_slice(&client.octets());
+    body[28..34].copy_from_slice(&MAC.0);
+    body[236..240].copy_from_slice(&[99, 130, 83, 99]);
+    let gateway = GATEWAY.octets();
+    body.extend_from_slice(&[53, 1, kind, 54, 4]);
+    body.extend_from_slice(&gateway);
+    body.extend_from_slice(&[51, 4, 0, 1, 0x51, 0x80, 1, 4, 255, 255, 255, 0, 3, 4]);
+    body.extend_from_slice(&gateway);
+    body.extend_from_slice(&[6, 4]);
+    body.extend_from_slice(&dns.octets());
+    body.push(255);
+    body
+}
+
+/// Les adresses à qui le client a posé des questions DNS dans `frames`.
+fn dns_destinations(frames: &[Vec<u8>]) -> Vec<Ipv4Addr> {
+    frames
+        .iter()
+        .filter(|frame| {
+            frame.len() > 42
+                && frame[12..14] == [0x08, 0x00]
+                && frame[23] == 17
+                && frame[36..38] == 53_u16.to_be_bytes()
+        })
+        .map(|frame| Ipv4Addr::new(frame[30], frame[31], frame[32], frame[33]))
+        .collect()
+}
+
+#[test]
+fn a_forged_dhcp_ack_during_the_lease_does_not_move_the_dns_server() {
+    // Seconde relecture, N3 : `smoltcp` ne compare pas le serveur d'un ACK
+    // reçu pendant le bail. Un voisin qui avait vu l'échange du début
+    // (l'identifiant passe en diffusion) donnait, à tout moment, un autre
+    // serveur DNS à la machine.
+    let (mut manager, handle, mut now) = connected(Lan::new(LanConfig::default()));
+    let xid = last_dhcp_xid_in(&handle.lan_mut(Lan::captured)).expect("un message DHCP");
+    for (wait, src) in [(20_000, GATEWAY), (1_000, STRANGER)] {
+        now = run_for(&mut manager, now, wait);
+        let refused = manager.ip_mut().refused_frames();
+        handle.lan_mut(|lan| lan.inject_udp(MAC.0, (src, 67), 68, &dhcp_reply(5, xid, STRANGER)));
+        now = run_for(&mut manager, now, 300);
+        assert_eq!(manager.ip_mut().refused_frames(), refused + 1, "{src}");
+        handle.lan_mut(Lan::captured);
+        let query = manager.ip_mut().resolve("silex.test").unwrap();
+        now = run_for(&mut manager, now, 300);
+        manager.ip_mut().forget_query(query);
+        let asked = dns_destinations(&handle.lan_mut(Lan::captured));
+        assert!(!asked.is_empty());
+        assert!(asked.iter().all(|to| *to == DNS), "{src} : {asked:?}");
+    }
+}
+
+#[test]
+fn a_forged_dhcp_nak_during_the_lease_cuts_nothing() {
+    // N3 encore : un NAK forgé retirait l'adresse, et TCP avec elle.
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(7, Box::new(Echo));
+    let (mut manager, handle, now) = connected(lan);
+    let xid = last_dhcp_xid_in(&handle.lan_mut(Lan::captured)).expect("un message DHCP");
+    let tcp = manager.ip_mut().tcp_connect(GATEWAY, 7).unwrap();
+    let now = run_until(&mut manager, now, now + 5_000, |m| {
+        m.ip_mut().tcp_state(tcp) == TcpState::Established
+    });
+    let now = run_for(&mut manager, now, 20_000);
+    handle.lan_mut(|lan| lan.inject_udp(MAC.0, (GATEWAY, 67), 68, &dhcp_reply(6, xid, DNS)));
+    run_for(&mut manager, now, 1_000);
+    assert_eq!(manager.status().phase, Phase::Connected);
+    assert!(manager.status().address.is_some());
+    assert_eq!(manager.ip_mut().tcp_state(tcp), TcpState::Established);
+}
+
+#[test]
+fn a_lease_is_renewed_through_the_filter() {
+    // Le chemin légitime : un bail de 20 s se renouvelle (question au
+    // serveur du bail, réponse de lui) sans que la connexion bouge.
+    let config = LanConfig {
+        lease_secs: 20,
+        ..LanConfig::default()
+    };
+    let (mut manager, handle) = manager(config);
+    let mut now = run_until(&mut manager, 0, 5_000, |m| {
+        m.status().phase == Phase::Connected
+    });
+    let acks = handle.lan(|lan| lan.counters().dhcp_acks);
+    while now < 70_000 {
+        manager.poll(Instant::from_millis(now));
+        assert_eq!(manager.status().phase, Phase::Connected, "à {now} ms");
+        now += 10;
+    }
+    assert!(handle.lan(|lan| lan.counters().dhcp_acks) >= acks + 3);
+}
+
+#[test]
+fn an_arp_reply_that_comes_too_late_is_not_taken() {
+    // Mutation survivante de la seconde relecture : le filtre jugé à
+    // l'heure 0, une réponse ARP restait admise sans limite de temps.
+    // La pile interroge un voisin qui ne répond pas, renonce ; la
+    // « réponse » arrive quatre secondes après la dernière question.
+    let (mut manager, handle, now) = connected(Lan::new(LanConfig::default()));
+    let silent = manager.ip_mut().tcp_connect(STRANGER, 7).unwrap();
+    let now = run_for(&mut manager, now, 1_500);
+    let asked = handle.lan_mut(Lan::captured);
+    assert!(
+        told(&asked).contains(&"ARP".to_owned()),
+        "{:?}",
+        told(&asked)
+    );
+    manager.ip_mut().tcp_abort(silent);
+    let client = LanConfig::default().client;
+    // Tant que la question est fraîche, la réponse entre.
+    let refused = manager.ip_mut().refused_frames();
+    handle.lan_mut(|lan| lan.inject_arp(MAC.0, 2, (FORGED, STRANGER), client));
+    let now = run_for(&mut manager, now, 100);
+    assert_eq!(manager.ip_mut().refused_frames(), refused);
+    // Une réponse par question : la même, rejouée, est jetée.
+    handle.lan_mut(|lan| lan.inject_arp(MAC.0, 2, (FORGED, STRANGER), client));
+    let now = run_for(&mut manager, now, 100);
+    assert_eq!(manager.ip_mut().refused_frames(), refused + 1);
+    // Nouvelle question, puis le silence : quatre secondes après, plus
+    // rien n'est attendu.
+    let silent = manager
+        .ip_mut()
+        .tcp_connect(Ipv4Addr::new(10, 0, 2, 98), 7)
+        .unwrap();
+    let now = run_for(&mut manager, now, 300);
+    manager.ip_mut().tcp_abort(silent);
+    handle.lan_mut(Lan::captured);
+    let now = run_for(&mut manager, now, 4_000);
+    let late = handle.lan_mut(Lan::captured);
+    assert!(
+        !told(&late).contains(&"ARP".to_owned()),
+        "plus de question depuis quatre secondes : {:?}",
+        told(&late)
+    );
+    let refused = manager.ip_mut().refused_frames();
+    let other = (FORGED, Ipv4Addr::new(10, 0, 2, 98));
+    handle.lan_mut(|lan| lan.inject_arp(MAC.0, 2, other, client));
+    run_for(&mut manager, now, 100);
+    assert_eq!(manager.ip_mut().refused_frames(), refused + 1);
+}
+
+#[test]
+fn arp_meant_for_others_never_waits_in_the_queue() {
+    // F3 (b) : l'ARP destiné à d'autres remplissait la file de 64 trames
+    // entre deux `poll` et chassait le trafic utile.
+    let (mut manager, handle, now) = connected(Lan::new(LanConfig::default()));
+    let now = run_for(&mut manager, now, 200);
+    let refused = manager.ip_mut().refused_frames();
+    handle.lan_mut(|lan| {
+        for host in 100..115 {
+            let other = Ipv4Addr::new(10, 0, 2, host);
+            lan.inject_arp(MAC.0, 1, (FORGED, STRANGER), other);
+            lan.inject_arp(MAC.0, 2, (FORGED, STRANGER), other);
+        }
+    });
+    // Le gestionnaire remet les trames, la pile les juge : toutes sont
+    // jetées par le filtre et comptées, aucune n'a tenu de place.
+    let now = run_for(&mut manager, now, 50);
+    assert_eq!(manager.ip_mut().refused_frames(), refused + 30);
+    // Une question sur notre adresse entre, et elle a sa réponse.
+    handle.lan_mut(|lan| {
+        lan.captured();
+        lan.inject_arp(MAC.0, 1, (FORGED, STRANGER), LanConfig::default().client);
+    });
+    run_for(&mut manager, now, 50);
+    assert_eq!(manager.ip_mut().refused_frames(), refused + 30);
+    assert_eq!(told(&handle.lan_mut(Lan::captured)), ["ARP"]);
+}
+
+#[test]
+fn strangers_cannot_crowd_a_dns_answer_out() {
+    // F2 : la prise d'une question ne garde que quatre datagrammes ; qui
+    // devinait le port la remplissait, et la vraie réponse était perdue.
+    // Le filtre ne laisse entrer que ce qui vient d'un serveur du bail,
+    // port 53.
+    let (mut manager, handle, now, question, port, query) = pending_query();
+    let lie = dns_answer(&question, [0x81, 0x80], Some(Ipv4Addr::new(6, 6, 6, 6)));
+    let truth = dns_answer(&question, [0x81, 0x80], Some(Ipv4Addr::new(10, 0, 2, 42)));
+    handle.lan_mut(|lan| {
+        for _ in 0..8 {
+            lan.inject_udp(MAC.0, (STRANGER, 53), port, &lie);
+            lan.inject_udp(MAC.0, (DNS, 5353), port, &lie);
+        }
+        lan.inject_udp(MAC.0, (DNS, 53), port, &truth);
+    });
+    run_for(&mut manager, now, 300);
+    assert_eq!(
+        manager.ip_mut().resolution(query),
+        Resolution::Found(vec![Ipv4Addr::new(10, 0, 2, 42)])
+    );
 }
