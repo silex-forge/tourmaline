@@ -40,7 +40,9 @@ use tourmaline_tls::{
     RevocationLists, RevocationPolicy, SecondsClock, TlsError, TlsSession, TlsState, TlsStream,
     client_config, client_config_with_revocation, public_roots, revocation_heap_peak,
 };
-use tourmaline_tls::{INCOMING_LIMIT, SESSION_HEAP_MAX, SESSION_HEAP_TYPICAL};
+use tourmaline_tls::{
+    Crypto, HANDSHAKE_TIMEOUT_MS, INCOMING_LIMIT, SESSION_HEAP_MAX, SESSION_HEAP_TYPICAL,
+};
 
 const MAC: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
 /// 2026-12-19 à 0 h UTC, en secondes depuis 1970.
@@ -61,6 +63,12 @@ impl SharedEntropy for Urandom {
 }
 
 static URANDOM: Urandom = Urandom;
+
+/// La cryptographie du client, faite une fois (voir [`Crypto`]).
+static CRYPTO: std::sync::LazyLock<Crypto> = std::sync::LazyLock::new(|| Crypto::new(&URANDOM));
+/// Le fournisseur du serveur d'essai, fait une fois lui aussi.
+static SERVER_CRYPTO: std::sync::LazyLock<Arc<rustls::crypto::CryptoProvider>> =
+    std::sync::LazyLock::new(|| Arc::new(onyx_rustls::provider(&URANDOM)));
 
 fn random<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
@@ -415,7 +423,7 @@ fn roots_of(pki: &Pki) -> RootCertStore {
 fn server_config(pki: &Pki) -> Arc<ServerConfig> {
     let key: Arc<dyn SigningKey> = Arc::new(pki.key.clone());
     let certified = CertifiedKey::new(pki.chain.clone(), key);
-    let config = ServerConfig::builder_with_provider(Arc::new(onyx_rustls::provider(&URANDOM)))
+    let config = ServerConfig::builder_with_provider(SERVER_CRYPTO.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
@@ -495,7 +503,7 @@ impl TcpService for Https {
 // --- Le client : gestionnaire, pile, TLS ------------------------------------
 
 fn config(roots: RootCertStore) -> Arc<ClientConfig> {
-    client_config(&URANDOM, Arc::new(SecondsClock(now)), roots).unwrap()
+    client_config(&CRYPTO, Arc::new(SecondsClock(now)), roots).unwrap()
 }
 
 /// Ce que le client a obtenu : la réponse entière, ou l'échec de TLS.
@@ -531,18 +539,34 @@ struct Outcome {
     alert: Option<AlertDescription>,
     /// Le plus de texte clair reçu et pas encore lu, vu par le client.
     most_pending: usize,
+    /// La plus longue sortie `Debug` du flux, et si elle a dit que des
+    /// octets attendaient de partir.
+    longest_debug: usize,
+    unsent_said: bool,
 }
 
-/// Mène l'échange ; le client ne lit rien pendant les `hold` premiers tours
-/// après l'ouverture de la connexion. Après un échec, le réseau tourne
-/// encore jusqu'à 3 s simulées pour que l'alerte du client arrive au
-/// serveur.
+/// [`run_padded`] sans bourrage.
 fn run(
     served: &Pki,
     client: Arc<ClientConfig>,
     server_name: &str,
     body: &str,
     hold: u64,
+) -> Outcome {
+    run_padded(served, client, server_name, body, hold, 0)
+}
+
+/// Mène l'échange ; le client ne lit rien pendant les `hold` premiers tours
+/// après l'ouverture de la connexion. Après un échec, le réseau tourne
+/// encore jusqu'à 3 s simulées pour que l'alerte du client arrive au
+/// serveur.
+fn run_padded(
+    served: &Pki,
+    client: Arc<ClientConfig>,
+    server_name: &str,
+    body: &str,
+    hold: u64,
+    padding: usize,
 ) -> Outcome {
     let gateway = Ipv4Addr::new(10, 0, 2, 2);
     let alert = AlertSlot::default();
@@ -552,7 +576,7 @@ fn run(
     let mut manager = Manager::new(
         link,
         OpenOnly,
-        Stack::new(MAC, 0x5eed),
+        Stack::new(MAC, tourmaline_sim::SeededEntropy::boxed(0x5eed)),
         VolatileSecrets::default(),
         Timeouts::default(),
     );
@@ -562,6 +586,7 @@ fn run(
     let mut failure: Option<(TlsError, u64)> = None;
     let mut opened: Option<u64> = None;
     let mut most_pending = 0;
+    let (mut longest_debug, mut unsent_said) = (0, false);
     for step in 0..6_000_u64 {
         manager.poll(Instant::from_millis(step * 10));
         while manager.next_event().is_some() {}
@@ -572,6 +597,8 @@ fn run(
                 result: Err(error),
                 alert: *alert.lock().unwrap(),
                 most_pending,
+                longest_debug,
+                unsent_said,
             };
         }
         if manager.status().phase != Phase::Connected {
@@ -580,6 +607,9 @@ fn run(
         let stack = manager.ip_mut();
         if let Some(tls) = stream.as_mut() {
             tls.poll(stack);
+            let shown = format!("{tls:?}");
+            longest_debug = longest_debug.max(shown.len());
+            unsent_said |= shown.contains("unsent: <") && !shown.contains("unsent: <0 octets>");
             most_pending = most_pending.max(tls.pending());
             let since = *opened.get_or_insert(step);
             let mut buffer = [0u8; 1024];
@@ -602,6 +632,8 @@ fn run(
                         result: Ok(String::from_utf8(response).unwrap()),
                         alert: *alert.lock().unwrap(),
                         most_pending,
+                        longest_debug,
+                        unsent_said,
                     };
                 }
                 _ => {}
@@ -613,8 +645,11 @@ fn run(
             let mut tls =
                 TlsStream::connect(stack, addresses[0], 443, client.clone(), server_name).unwrap();
             tls.write(
-                format!("GET / HTTP/1.1\r\nHost: {server_name}\r\nConnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "GET / HTTP/1.1\r\nHost: {server_name}\r\nX-Bourre: {}\r\nConnection: close\r\n\r\n",
+                    "a".repeat(padding)
+                )
+                .as_bytes(),
             );
             stream = Some(tls);
         }
@@ -628,6 +663,18 @@ fn https_end_to_end_through_the_simulated_network() {
     let response = fetch(&served, config(roots_of(&served)), "site.test").unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.ends_with(BODY), "{response}");
+}
+
+#[test]
+fn a_stream_debug_says_how_much_waits_never_the_bytes() {
+    // N4 : `TlsStream` dérivait `Debug` et montrait `unsent`, les octets
+    // (chiffrés) que TCP n'a pas encore pris. Une demande plus grosse que
+    // le tampon TCP les fait attendre : `Debug` en dit le nombre.
+    let pki = valid();
+    let outcome = run_padded(&pki, config(roots_of(&pki)), "site.test", BODY, 0, 60_000);
+    assert!(outcome.result.unwrap().ends_with(BODY));
+    assert!(outcome.unsent_said, "des octets ont attendu");
+    assert!(outcome.longest_debug < 400, "{}", outcome.longest_debug);
 }
 
 #[test]
@@ -787,7 +834,7 @@ fn lists(missing: RevocationPolicy, crls: &[Vec<u8>]) -> RevocationLists {
 /// Un client qui croit la racine de `pki` et juge la révocation par `crls`.
 fn config_revoking(pki: &Pki, missing: RevocationPolicy, crls: &[Vec<u8>]) -> Arc<ClientConfig> {
     client_config_with_revocation(
-        &URANDOM,
+        &CRYPTO,
         Arc::new(SecondsClock(now)),
         roots_of(pki),
         lists(missing, crls),
@@ -924,7 +971,7 @@ fn the_policy_is_the_one_the_caller_chose() {
 fn refusing_the_unknown_without_any_list_is_a_configuration_error() {
     // Sinon rustls ne jugerait rien, et tout serait accepté.
     let refused = client_config_with_revocation(
-        &URANDOM,
+        &CRYPTO,
         Arc::new(SecondsClock(now)),
         roots_of(&valid()),
         RevocationLists::new(RevocationPolicy::Strict),
@@ -936,7 +983,7 @@ fn refusing_the_unknown_without_any_list_is_a_configuration_error() {
 fn without_any_list_nothing_changes() {
     let served = valid();
     let client = client_config_with_revocation(
-        &URANDOM,
+        &CRYPTO,
         Arc::new(SecondsClock(now)),
         roots_of(&served),
         RevocationLists::new(RevocationPolicy::Lenient),
@@ -1072,7 +1119,7 @@ fn no_altered_revoking_list_lets_the_certificate_through() {
             continue;
         }
         let client = client_config_with_revocation(
-            &URANDOM,
+            &CRYPTO,
             Arc::new(SecondsClock(now)),
             roots_of(&served),
             lists,
@@ -1125,7 +1172,7 @@ fn configured(
     for crl in crls {
         let _ = lists.add(crl);
     }
-    client_config_with_revocation(&URANDOM, Arc::new(SecondsClock(now)), roots_of(pki), lists)
+    client_config_with_revocation(&CRYPTO, Arc::new(SecondsClock(now)), roots_of(pki), lists)
 }
 
 #[test]
@@ -1150,7 +1197,7 @@ fn a_refused_list_fails_the_whole_configuration() {
         );
         assert_eq!(lists.refusal(), Some(refusal));
         let built = client_config_with_revocation(
-            &URANDOM,
+            &CRYPTO,
             Arc::new(SecondsClock(now)),
             roots_of(&served),
             lists,
@@ -1476,7 +1523,7 @@ fn a_cross_signed_intermediate_escapes_the_lenient_policy_not_the_strict_one() {
     };
     let client = |policy| {
         client_config_with_revocation(
-            &URANDOM,
+            &CRYPTO,
             Arc::new(SecondsClock(now)),
             roots.clone(),
             lists(policy, &crls),
@@ -1680,7 +1727,7 @@ fn construction_cost(roots: RootCertStore, crls: &[Vec<u8>]) -> (usize, usize, u
     }
     let (_, adding) = counting::since(start);
     let config =
-        client_config_with_revocation(&URANDOM, Arc::new(SecondsClock(now)), roots, lists).unwrap();
+        client_config_with_revocation(&CRYPTO, Arc::new(SecondsClock(now)), roots, lists).unwrap();
     let (kept, peak) = counting::since(start);
     drop(config);
     (kept, peak, adding)
@@ -1780,7 +1827,7 @@ fn rule_cost(roots: RootCertStore, crls: &[Vec<u8>]) -> (usize, usize, usize) {
     for crl in crls {
         kept += usize::from(lists.add(crl).is_ok());
     }
-    let config = client_config_with_revocation(&URANDOM, Arc::new(SecondsClock(now)), roots, lists);
+    let config = client_config_with_revocation(&CRYPTO, Arc::new(SecondsClock(now)), roots, lists);
     let (_, peak) = counting::since(start);
     drop(config);
     (peak, revocation_heap_peak(crls.len(), total, largest), kept)
@@ -2089,4 +2136,135 @@ fn a_flooded_idle_session_is_measured() {
     assert!(open >= PLAIN_BACKLOG, "{open}");
     assert!(peak <= SESSION_HEAP_MAX, "{peak}");
     assert!(after <= 1 << 10, "{after}");
+}
+
+// --- Audit du 2026-12-24 : une session finie rend son emplacement TCP -------
+
+type Online = Manager<SimEthernet, OpenOnly, Stack, VolatileSecrets>;
+
+/// Un client connecté au réseau `lan`, et l'instant atteint (ms).
+fn online(lan: Lan) -> (Online, u64) {
+    let (link, _handle) = SimEthernet::new(MAC, lan);
+    let mut manager = Manager::new(
+        link,
+        OpenOnly,
+        Stack::new(MAC, tourmaline_sim::SeededEntropy::boxed(0x5eed)),
+        VolatileSecrets::default(),
+        Timeouts::default(),
+    );
+    for step in 0..500_u64 {
+        manager.poll(Instant::from_millis(step * 10));
+        if manager.status().phase == Phase::Connected {
+            return (manager, step * 10);
+        }
+    }
+    panic!("pas d'adresse");
+}
+
+/// Fait tourner `manager` et `streams` de `from` pendant `span` ms au
+/// plus, jusqu'à ce que `done` soit vrai ; rend l'instant atteint.
+fn drive(
+    manager: &mut Online,
+    streams: &mut [TlsStream],
+    from: u64,
+    span: u64,
+    done: impl Fn(&[TlsStream]) -> bool,
+) -> u64 {
+    let mut now = from;
+    while now < from + span {
+        manager.poll(Instant::from_millis(now));
+        for stream in streams.iter_mut() {
+            stream.poll(manager.ip_mut());
+        }
+        now += 10;
+        if done(streams) {
+            break;
+        }
+    }
+    now
+}
+
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+
+fn failed(streams: &[TlsStream]) -> bool {
+    streams
+        .iter()
+        .all(|stream| matches!(stream.state(), TlsState::Failed(_)))
+}
+
+#[test]
+fn refused_connections_give_their_slot_back() {
+    // T1 : rien n'écoute sur le port 443 (le serveur simulé répond RST).
+    // Cinq connexions de suite, chacune menée jusqu'à l'échec : la
+    // cinquième doit encore trouver un emplacement TCP.
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(444, Box::new(tourmaline_sim::Echo));
+    let (mut manager, mut now) = online(lan);
+    let client = config(public_roots());
+    for attempt in 0..5 {
+        let stream =
+            TlsStream::connect(manager.ip_mut(), GATEWAY, 443, client.clone(), "site.test")
+                .unwrap_or_else(|error| panic!("connexion {attempt} : {error:?}"));
+        let mut streams = [stream];
+        now = drive(&mut manager, &mut streams, now, 5_000, failed);
+        assert!(
+            failed(&streams),
+            "connexion {attempt} : {:?}",
+            streams[0].state()
+        );
+        // Encore quelques tours, comme un appelant qui finit son travail.
+        now = drive(&mut manager, &mut streams, now, 200, |_| false);
+    }
+}
+
+#[test]
+fn a_mute_server_does_not_hold_a_session_forever() {
+    // T2 : le serveur accepte la connexion TCP puis se tait. La poignée de
+    // main échoue à son échéance et l'emplacement est rendu.
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(443, Box::new(tourmaline_sim::Mute));
+    let (mut manager, now) = online(lan);
+    let client = config(public_roots());
+    let stream =
+        TlsStream::connect(manager.ip_mut(), GATEWAY, 443, client.clone(), "site.test").unwrap();
+    let mut streams = [stream];
+    let before = now;
+    let now = drive(&mut manager, &mut streams, now, 40_000, failed);
+    assert_eq!(streams[0].state(), TlsState::Failed(TlsError::TimedOut));
+    assert!(streams[0].is_released());
+    let waited = now - before;
+    assert!(
+        (HANDSHAKE_TIMEOUT_MS..HANDSHAKE_TIMEOUT_MS + 100).contains(&waited),
+        "{waited} ms"
+    );
+    drive(&mut manager, &mut streams, now, 200, |_| false);
+    assert_eq!(manager.ip_mut().tcp_in_use(), 0);
+    for _ in 0..4 {
+        TlsStream::connect(manager.ip_mut(), GATEWAY, 443, client.clone(), "site.test").unwrap();
+    }
+}
+
+#[test]
+fn an_aborted_stream_gives_its_slot_back_at_once() {
+    // T1, T2 : l'appelant a sa propre échéance ; `abort` rend la place,
+    // que la connexion TCP s'ouvre encore (aucun serveur : SYN sans
+    // réponse) ou que la poignée de main attende (serveur muet).
+    for lan in [
+        Lan::new(LanConfig::default()),
+        Lan::new(LanConfig::default()).with_tcp_service(443, Box::new(tourmaline_sim::Mute)),
+    ] {
+        let (mut manager, mut now) = online(lan);
+        let client = config(public_roots());
+        for _ in 0..6 {
+            let stream =
+                TlsStream::connect(manager.ip_mut(), GATEWAY, 443, client.clone(), "site.test")
+                    .unwrap();
+            let mut streams = [stream];
+            now = drive(&mut manager, &mut streams, now, 2_000, |_| false);
+            assert_eq!(manager.ip_mut().tcp_in_use(), 1);
+            streams[0].abort(manager.ip_mut());
+            assert_eq!(streams[0].state(), TlsState::Failed(TlsError::Protocol));
+            assert!(streams[0].is_released());
+            now = drive(&mut manager, &mut streams, now, 50, |_| false);
+            assert_eq!(manager.ip_mut().tcp_in_use(), 0);
+        }
+    }
 }

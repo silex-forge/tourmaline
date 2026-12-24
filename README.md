@@ -6,16 +6,19 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.9.2 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.10.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
-d'Onyx 0.16.1 ; alerte TLS envoyée à chaque refus depuis la 0.7.0 ;
+d'Onyx 0.18.0 ; alerte TLS envoyée à chaque refus depuis la 0.7.0 ;
 révocation par des CRL fournies par l'appelant depuis la 0.8.0, durcie en
 0.9.0 : liste refusée = configuration refusée, politique `Strict` ou
 `Lenient` choisie par l'appelant), testés
 sur l'hôte ; revue de sécurité de TLS et WPA2 dans
-`docs/audit/2026-12-19-tls-wpa.md` ; sous Silex, sous QEMU, adresse par
+`docs/audit/2026-12-19-tls-wpa.md`, suites de l'audit indépendant de la 0.9.1
+(connexions qui ne tiennent plus sans fin, DNS et TCP imprévisibles, phrase
+Wi-Fi jamais effacée par un refus) dans
+`docs/audit/2026-12-24-audit-independant.md` ; sous Silex, sous QEMU, adresse par
 DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 (TLS n'est pas encore branché dans l'assemblage).
 
@@ -30,11 +33,24 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
   adresse → connecté ; chaque phase a son échéance, un échec est réessayé
   trois fois puis abandonné ; adresse perdue → nouvelle demande ; lien perdu
   → nouvelle association ; phrase absente ou refusée → demande à
-  l'utilisateur.
+  l'utilisateur. Une phrase **enregistrée** n'est jamais effacée par un
+  refus (0.10.0) : le refus se déduit de trames sans MIC qu'un jumeau du
+  point d'accès peut émettre ; elle n'est remplacée que par une phrase qui
+  authentifie, ou oubliée à la demande (`Manager::forget`).
+- **Journal** (0.10.0) : la sortie `Debug` d'un SSID ne dit que sa
+  longueur, celle d'une adresse matérielle que sa moitié « fabricant »,
+  celle du nom d'un secret que sa longueur ; `Display` reste entier, pour
+  l'interface. Une trame EAPOL-Key ne montre ni nonce ni MIC ni données,
+  les données de clé jamais la clé de groupe, une résolution que le nombre
+  d'adresses trouvées. Un essai passe toutes ces structures en revue.
+  L'adresse locale, la passerelle et les serveurs DNS d'un bail ne sont
+  pas masqués.
 - **Wi-Fi** : modèle du balayage (réseaux visibles, signal, sécurité), choix
   du réseau connu le plus fort (jamais un point d'accès qui annonce une
-  sécurité plus faible que celle du profil), point d'accès en échec évité une
-  minute, demande de la phrase secrète par événement
+  sécurité plus faible que celle du profil ; `Manager::connect` non plus :
+  devant un jumeau ouvert d'un réseau connu protégé il rend
+  `ConnectError::Downgrade` et ne change rien), point d'accès en échec
+  évité une minute, demande de la phrase secrète par événement
   (`Event::PassphraseRequired`, réponse par `provide_passphrase`).
 - **Secrets** : une phrase secrète vit dans des octets effacés à la
   libération (`SecretBytes` d'Onyx), ne s'affiche jamais, et se garde dans
@@ -52,16 +68,48 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
   n'est retenu qu'après un MIC vérifié (0.7.0 : un faux message 1 au
   compteur énorme ne bloque plus le vrai message 3). Phrase fausse : le
   point d'accès répète le message 1, le quatrième la fait déclarer refusée.
+  Depuis la 0.10.0 : si le pilote rapporte l'élément RSN de la balise
+  (`Bss::rsne`), celui du message 3 doit lui être identique octet pour
+  octet ; un message 3 répété est reçu même une fois la connexion faite
+  (message 4 perdu : il est renvoyé, la connexion tient) ; une clé qui ne
+  se dérive pas est une erreur, jamais une clé nulle. Sans élément RSN
+  rapporté par le pilote, la connexion se fait quand même (une seule suite
+  est offerte : rien vers quoi déclasser) mais l'état le dit :
+  `Status::announcement == Unverifiable`, « sécurité annoncée non
+  vérifiable » ; l'élément sera exigé dès WPA3 (`Security::requires_rsne`).
+  Le compteur de réception de la clé de groupe (RSC du message 3) est remis
+  au pilote avec les clés (`Wifi::install_keys`) : c'est à lui de jeter les
+  trames de diffusion rejouées.
   Vecteurs officiels de l'IEEE 802.11 (annexe J.4 pour la clé, J.3 pour la
   PRF). WPA3, TKIP et le renouvellement de la clé de groupe ne sont pas
   pris en charge.
-- **DHCP et DNS** : la pile `smoltcp` (version figée) derrière le trait
-  `IpLayer` : bail obtenu, renouvelé, retiré à l'expiration ; résolution de
-  noms (A) vers les serveurs donnés par DHCP.
-- **TCP** (0.3.0) : client TCP (`tcp_connect`, `tcp_send`, `tcp_recv`,
-  `tcp_close`) ; quatre connexions au plus, tampons de 16 Kio chacune, port
-  local tiré de la plage éphémère ; une connexion finie ou refusée se dit
-  `Closed`, son emplacement est repris ; toutes oubliées quand l'adresse se
+- **DHCP** : la pile `smoltcp` (version figée) derrière le trait
+  `IpLayer` : bail obtenu, renouvelé, retiré à l'expiration.
+- **DNS** (résolveur propre depuis la 0.10.0, `tourmaline-stack/src/dns.rs`) :
+  enregistrements A vers les serveurs du bail, trois envois par serveur
+  (1 s, 2 s, 4 s) puis le suivant. Identifiant et port source de chaque
+  question tirés de l'entropie de l'appelant ; une réponse n'est prise que
+  si elle vient d'un serveur DNS du bail (n'importe lequel, par son
+  adresse **et** son port 53) et porte l'identifiant et la question — un « ce nom n'existe pas » forgé sans
+  connaître le nom ne fait rien échouer. Lecture bornée : noms de 255
+  octets, 16 renvois de compression vers l'arrière, 32 enregistrements, 8
+  alias, 8 adresses. Huit questions au plus à la fois ; aucune ne tient
+  sa place sans fin : `Stack::forget_query` l'annule, et une réponse que
+  personne ne lit est oubliée après 30 s (`DNS_UNREAD_MS`).
+- **TCP** : client TCP (`tcp_connect`, `tcp_send`, `tcp_recv`,
+  `tcp_close`, `tcp_abort`) ; quatre connexions au plus, tampons de 16 Kio
+  chacune ; port local et numéro de séquence initial tirés de l'entropie de
+  l'appelant (0.10.0). **Aucune connexion ne tient sa place sans fin**
+  (0.10.0) : refusée, ou perdue (30 s sans un paquet du pair, sondes toutes
+  les 10 s), elle se dit `Closed` et sa place se rend d'elle-même une fois
+  lue (de même si c'est le pair qui a fermé : tout lu, la pile ferme notre
+  côté et rend la place) ; fermée par `tcp_close`, elle est coupée par RST si le pair n'a pas
+  fini après 5 s ; `tcp_abort` coupe tout de suite. À travers `TlsStream` :
+  poignée de main bornée à 30 s (`TlsError::TimedOut`), `abort`, et la
+  place est rendue même si le serveur refuse la connexion (jusqu'à la
+  0.9.2, quatre refus suffisaient à rendre tout TCP `Busy` pour toujours).
+  Ce qui reste à l'appelant : l'échéance d'une session **ouverte** dont le
+  serveur répond sans rien dire d'utile. Toutes oubliées quand l'adresse se
   perd.
 - **Sous Silex** (0.3.0) : le service `reseau` de l'assemblage relie le
   gestionnaire au pilote virtio-net de Quartz (protocole des trames de
@@ -89,7 +137,7 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 |---|---|
 | `tourmaline-link` | trait du pilote de lien (Ethernet, Wi-Fi), modèle du balayage, SSID, adresses, instants |
 | `tourmaline-manager` | profils, choix du réseau, machine à états, secrets, gestionnaire (`Manager`) |
-| `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, DNS, client TCP) |
+| `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, client TCP à délais bornés) et résolveur DNS propre |
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
 | `tourmaline-tls` | client TLS 1.3 : `rustls` sans entrée-sortie sur le fournisseur d'Onyx, porté par le TCP de `tourmaline-stack` ; racines publiques ; révocation par des CRL fournies (`RevocationLists`) |
 | `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur TCP de la passerelle — écho ou service branché, HTTPS dans les essais de TLS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
@@ -101,7 +149,9 @@ sans entrée-sortie : l'appelant donne l'instant à chaque `poll`.
 
 ```rust,ignore
 let auth = Wpa2Supplicant::new(nonces); // nonces : entropie du noyau
-let mut manager = Manager::new(link, auth, Stack::new(mac, seed),
+// entropie : impl tourmaline_stack::Entropy (entropie du noyau) ; ports,
+// identifiants DNS et numéros de séquence TCP en sortent.
+let mut manager = Manager::new(link, auth, Stack::new(mac, Box::new(entropie)),
                                VolatileSecrets::default(), Timeouts::default());
 manager.add_profile(Profile::wifi(ssid, Security::Wpa2Personal));
 loop {
@@ -113,10 +163,12 @@ loop {
 
 // TLS 1.3, une fois connecté :
 static ENTROPIE: Systeme = Systeme; // impl SharedEntropy (service entropy)
-let config = client_config(&ENTROPIE, Arc::new(SecondsClock(heure)), public_roots())?;
+let crypto = Crypto::new(&ENTROPIE); // UNE fois par processus, puis partagé
+let config = client_config(&crypto, Arc::new(SecondsClock(heure)), public_roots())?;
 let mut tls = TlsStream::connect(manager.ip_mut(), adresse, 443, config, "site.test")?;
 tls.write(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n");
 // à chaque tour : manager.poll(..) ; tls.poll(manager.ip_mut()) ; tls.read(..)
+// jusqu'à tls.is_released() ; échéance de l'appelant : tls.abort(manager.ip_mut())
 
 // Avec la révocation : des CRL (DER) obtenues par l'appelant.
 let mut listes = RevocationLists::new(RevocationPolicy::Lenient); // ou Strict
@@ -124,7 +176,7 @@ for crl in &crls {
     if let Err(refus) = listes.add(crl) { journal(refus) } // rang et raison
 }
 // Une seule liste refusée : Err(TlsError::RevocationListRefused(premier refus)).
-let config = client_config_with_revocation(&ENTROPIE, horloge, public_roots(), listes)?;
+let config = client_config_with_revocation(&crypto, horloge, public_roots(), listes)?;
 ```
 
 ## Révocation des certificats
@@ -199,7 +251,7 @@ plus haut du tas de la construction entière (`add` de chaque liste puis
       + CRL_HEAP_PER_BYTE (7) × total + CRL_HEAP_PER_LARGEST_BYTE (9) × plus_grande
 
 en comptant **toutes les listes données, refusées comprises**. Une liste
-seule de 128 Kio : 2,1 Mio garantis. L'essai
+seule de 128 Kio : 2 115 584 octets garantis (2,02 Mio). L'essai
 `the_heap_rule_holds_for_every_shape` mesure avec un allocateur qui compte
 (octets demandés, une recopie comptant l'ancien bloc et le nouveau) 210
 formes et rougit si l'une dépasse la règle ; au plus près, la
@@ -267,7 +319,7 @@ rafraîchissement des listes (à l'assemblage).
 ## Dépendances
 
 Rust pur, aucun C, aucune crate `-sys`. Tierces : `smoltcp` 0.14.0 et ses
-transitives ; `onyx-crypto` (Onyx 0.16.1), avec sa famille `legacy`
+transitives ; `onyx-crypto` (Onyx 0.18.0), avec sa famille `legacy`
 pour WPA2 seulement (`sha1`, `hmac`, `pbkdf2`, `aes`, `aes-kw`, épinglées
 par Onyx) ; pour TLS, `onyx-rustls` (même révision), `rustls` =0.23.49
 sans fonctionnalité par défaut et l'arbre qu'Onyx a relu (dont

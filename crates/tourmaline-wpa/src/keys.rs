@@ -16,6 +16,10 @@ const PSK_ROUNDS: u32 = 4096;
 /// Longueur d'une PTK pour CCMP : KCK, KEK et TK de 16 octets.
 const PTK_LEN: usize = 48;
 
+/// La clé maîtresse n'a pas pu être dérivée de la phrase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PmkError;
+
 /// Clé maîtresse de la paire (256 bits).
 pub struct Pmk(SecretBytes);
 
@@ -23,20 +27,23 @@ impl Pmk {
     /// La PMK du réseau `ssid` : PBKDF2-HMAC-SHA1(phrase, SSID, 4096, 256
     /// bits), ou la clé brute si la phrase est faite de 64 chiffres
     /// hexadécimaux (annexe J.4).
-    #[must_use]
-    pub fn from_passphrase(passphrase: &Passphrase, ssid: &Ssid) -> Self {
-        let text = passphrase.expose();
+    ///
+    /// # Errors
+    /// [`PmkError`] si Onyx refuse la dérivation. Cela n'arrive pas avec
+    /// une [`Passphrase`] (jamais vide) et les tours de la norme, mais une
+    /// clé nulle n'est jamais rendue à la place.
+    pub fn from_passphrase(passphrase: &Passphrase, ssid: &Ssid) -> Result<Self, PmkError> {
+        Self::derive(passphrase.expose(), ssid, PSK_ROUNDS).ok_or(PmkError)
+    }
+
+    fn derive(text: &[u8], ssid: &Ssid, rounds: u32) -> Option<Self> {
         let mut key = SecretBytes::new(alloc::vec![0; 32]);
         if !decode_hex(text, key.expose_mut()) {
-            // Une phrase n'est jamais vide (`Passphrase::new`) et les tours
-            // sont fixés : Onyx ne refuse pas.
-            if let Ok(derived) =
-                legacy::pbkdf2_hmac_sha1(Protocol::Wpa2, text, ssid.as_bytes(), PSK_ROUNDS)
-            {
-                key.expose_mut().copy_from_slice(derived.expose());
-            }
+            let derived =
+                legacy::pbkdf2_hmac_sha1(Protocol::Wpa2, text, ssid.as_bytes(), rounds).ok()?;
+            key.expose_mut().copy_from_slice(derived.expose());
         }
-        Self(key)
+        Some(Self(key))
     }
 
     /// Une PMK donnée telle quelle.
@@ -95,7 +102,23 @@ pub fn prf_sha1(key: &[u8], label: &[u8], data: &[&[u8]], out: &mut [u8]) {
 
 /// Clé temporelle de la paire, pour CCMP : KCK (MIC des trames EAPOL-Key),
 /// KEK (chiffrement des données de clé), TK (chiffrement des données).
-pub struct Ptk(SecretBytes);
+pub struct Ptk(alloc::boxed::Box<Parts>);
+
+/// Les trois clés, chacune de sa taille : aucune lecture ne peut manquer,
+/// donc aucune clé de repli (nulle) n'existe.
+struct Parts {
+    kck: [u8; 16],
+    kek: [u8; 16],
+    tk: [u8; 16],
+}
+
+impl Drop for Ptk {
+    fn drop(&mut self) {
+        self.0.kck.zeroize();
+        self.0.kek.zeroize();
+        self.0.tk.zeroize();
+    }
+}
 
 impl Ptk {
     /// PRF-384(PMK, « Pairwise key expansion », min(AA, SPA) ‖ max(AA, SPA)
@@ -114,45 +137,69 @@ impl Ptk {
         } else {
             (snonce, anonce)
         };
-        let mut ptk = SecretBytes::new(alloc::vec![0; PTK_LEN]);
+        let mut all = SecretBytes::new(alloc::vec![0; PTK_LEN]);
         prf_sha1(
             pmk.expose(),
             b"Pairwise key expansion",
             &[&low_mac.0, &high_mac.0, low_nonce, high_nonce],
-            ptk.expose_mut(),
+            all.expose_mut(),
         );
-        Self(ptk)
-    }
-
-    fn part(&self, from: usize) -> &[u8; 16] {
-        self.0
-            .expose()
-            .get(from..)
-            .and_then(|rest| rest.first_chunk::<16>())
-            .unwrap_or(&[0; 16])
+        let mut ptk = Self(alloc::boxed::Box::new(Parts {
+            kck: [0; 16],
+            kek: [0; 16],
+            tk: [0; 16],
+        }));
+        let parts = &mut *ptk.0;
+        let places = parts
+            .kck
+            .iter_mut()
+            .chain(parts.kek.iter_mut())
+            .chain(parts.tk.iter_mut());
+        for (place, byte) in places.zip(all.expose()) {
+            *place = *byte;
+        }
+        ptk
     }
 
     /// Clé de confirmation (KCK).
     #[must_use]
     pub fn kck(&self) -> &[u8; 16] {
-        self.part(0)
+        &self.0.kck
     }
 
     /// Clé de chiffrement des clés (KEK).
     #[must_use]
     pub fn kek(&self) -> &[u8; 16] {
-        self.part(16)
+        &self.0.kek
     }
 
     /// Clé temporelle (TK) de CCMP.
     #[must_use]
     pub fn tk(&self) -> &[u8; 16] {
-        self.part(32)
+        &self.0.tk
     }
 }
 
 impl fmt::Debug for Ptk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Ptk(…)")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "essais")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_derivation_is_an_error_not_a_zero_key() {
+        // T7 : ce qu'Onyx refuse (ici zéro tour, ou une phrase vide) ne
+        // devient jamais une clé nulle.
+        let ssid = Ssid::new(b"IEEE").unwrap();
+        assert!(Pmk::derive(b"password", &ssid, 0).is_none());
+        assert!(Pmk::derive(b"", &ssid, PSK_ROUNDS).is_none());
+        // Un tour suffit ici (les vecteurs de la norme, à 4096 tours,
+        // sont dans `tests/keys.rs`) : l'essai reste jouable sous Miri.
+        assert!(Pmk::derive(b"password", &ssid, 1).is_some());
     }
 }

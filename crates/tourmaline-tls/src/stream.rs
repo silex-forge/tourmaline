@@ -1,20 +1,32 @@
 //! Une session TLS portée par une connexion TCP de `tourmaline-stack`.
+//!
+//! Une connexion ne tient jamais sa place TCP sans fin : la poignée de
+//! main a une échéance ([`HANDSHAKE_TIMEOUT_MS`], ouverture TCP comprise),
+//! une session finie (fermée ou en échec) rend sa place dès que ses
+//! derniers octets sont partis, ou sans eux si TCP est mort ou s'ils ne
+//! partent pas dans le délai de grâce de la pile, et [`TlsStream::abort`]
+//! coupe tout de suite. Ce qui reste à l'appelant : l'échéance d'une
+//! session ouverte dont le serveur ne dit plus rien d'utile.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
 use rustls::ClientConfig;
-use tourmaline_stack::{Stack, TcpId, TcpState};
+use tourmaline_link::Instant;
+use tourmaline_stack::{Stack, TCP_CLOSE_GRACE_MS, TcpId, TcpState};
 
 use crate::session::{PLAIN_BACKLOG, TlsError, TlsSession, TlsState};
 
 /// Octets lus de la connexion TCP d'un coup.
 const READ_CHUNK: usize = 4 * 1024;
+/// Délai, en millisecondes, de [`TlsStream::connect`] à la session
+/// ouverte (ouverture TCP et poignée de main) ; passé ce délai, la session
+/// échoue ([`TlsError::TimedOut`]) et la connexion TCP est coupée.
+pub const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 
 /// Une connexion TLS sur TCP, menée par [`Self::poll`] à chaque tour du
 /// gestionnaire.
-#[derive(Debug)]
 pub struct TlsStream {
     tcp: TcpId,
     session: TlsSession,
@@ -22,6 +34,28 @@ pub struct TlsStream {
     unsent: Vec<u8>,
     /// La connexion TCP est établie.
     established: bool,
+    /// L'heure de la pile à l'ouverture.
+    started: Instant,
+    /// L'heure à laquelle la session s'est trouvée finie, des octets
+    /// encore à envoyer.
+    finished: Option<Instant>,
+    /// La place TCP est rendue (fermeture demandée ou coupure) : plus rien
+    /// ne passe.
+    released: bool,
+}
+
+/// `Debug` dit combien d'octets attendent, jamais lesquels : le premier
+/// message d'une session porte le nom du serveur en clair.
+impl core::fmt::Debug for TlsStream {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("TlsStream")
+            .field("tcp", &self.tcp)
+            .field("session", &self.session)
+            .field("unsent", &format_args!("<{} octets>", self.unsent.len()))
+            .field("established", &self.established)
+            .field("released", &self.released)
+            .finish_non_exhaustive()
+    }
 }
 
 impl TlsStream {
@@ -47,6 +81,9 @@ impl TlsStream {
             session,
             unsent: Vec::new(),
             established: false,
+            started: stack.now(),
+            finished: None,
+            released: false,
         })
     }
 
@@ -59,8 +96,20 @@ impl TlsStream {
         }
     }
 
-    /// Fait passer les octets entre la connexion TCP et la session.
+    /// Fait passer les octets entre la connexion TCP et la session. À
+    /// appeler à chaque tour, jusqu'à [`Self::is_released`] : c'est ce qui
+    /// rend la place TCP d'une session finie.
     pub fn poll(&mut self, stack: &mut Stack) {
+        if self.released {
+            return;
+        }
+        if matches!(self.state(), TlsState::Connecting | TlsState::Handshaking)
+            && stack.now().millis_since(self.started) >= HANDSHAKE_TIMEOUT_MS
+        {
+            self.session.timed_out();
+            self.cut(stack);
+            return;
+        }
         match stack.tcp_state(self.tcp) {
             TcpState::Connecting => return,
             TcpState::Established => self.established = true,
@@ -86,18 +135,58 @@ impl TlsStream {
                 Ok(n) => {
                     self.unsent.drain(..n.min(self.unsent.len()));
                 }
-                Err(_) => self.session.transport_lost(),
+                Err(_) => {
+                    // TCP est mort : ce qui restait à dire ne partira pas.
+                    self.session.transport_lost();
+                    self.unsent.clear();
+                }
             }
         }
         if matches!(stack.tcp_state(self.tcp), TcpState::Closed) {
             // Fermée avant le `close_notify` du serveur : la réponse n'est
             // pas sûre d'être entière.
             self.session.transport_lost();
+            self.unsent.clear();
         }
-        if matches!(self.state(), TlsState::Closed | TlsState::Failed(_)) && self.unsent.is_empty()
-        {
-            stack.tcp_close(self.tcp);
+        if matches!(self.state(), TlsState::Closed | TlsState::Failed(_)) {
+            if self.unsent.is_empty() {
+                stack.tcp_close(self.tcp);
+                self.released = true;
+            } else {
+                // L'alerte ou le `close_notify` attend que le serveur
+                // lise : pas au-delà du délai de grâce.
+                let since = *self.finished.get_or_insert(stack.now());
+                if stack.now().millis_since(since) >= TCP_CLOSE_GRACE_MS {
+                    self.cut(stack);
+                }
+            }
         }
+    }
+
+    /// Coupe la connexion TCP (RST) et rend sa place.
+    fn cut(&mut self, stack: &mut Stack) {
+        self.unsent.clear();
+        stack.tcp_abort(self.tcp);
+        self.released = true;
+    }
+
+    /// Abandonne la connexion tout de suite : la session, si elle n'était
+    /// pas finie, échoue ([`TlsError::Protocol`]) ; la connexion TCP est
+    /// coupée (RST) et sa place rendue au prochain tour de la pile. Le
+    /// texte clair déjà reçu reste lisible. Pour l'échéance de l'appelant,
+    /// ou avant de lâcher une connexion qu'il ne mènera plus.
+    pub fn abort(&mut self, stack: &mut Stack) {
+        if !self.released {
+            self.session.transport_lost();
+            self.cut(stack);
+        }
+    }
+
+    /// Vrai une fois la place TCP rendue : [`Self::poll`] n'a plus rien à
+    /// faire.
+    #[must_use]
+    pub fn is_released(&self) -> bool {
+        self.released
     }
 
     /// Écrit du texte clair, chiffré dès que la session est ouverte.

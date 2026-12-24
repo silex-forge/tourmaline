@@ -11,12 +11,32 @@ const VENDOR: u8 = 0xdd;
 const GTK_KDE: [u8; 4] = [0x00, 0x0f, 0xac, 1];
 
 /// Ce que les données de clé contiennent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct KeyData<'a> {
     /// L'élément RSN entier (identifiant et longueur compris).
     pub rsne: Option<&'a [u8]>,
     /// L'indice et la clé de groupe.
     pub gtk: Option<(u8, &'a [u8])>,
+}
+
+impl core::fmt::Debug for KeyData<'_> {
+    /// La clé de groupe n'est jamais montrée : son indice et sa longueur
+    /// seulement, comme la longueur de l'élément RSN.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut shown = f.debug_struct("KeyData");
+        match self.rsne {
+            Some(element) => shown.field("rsne", &format_args!("<{} octets>", element.len())),
+            None => shown.field("rsne", &format_args!("aucun")),
+        };
+        match self.gtk {
+            Some((index, key)) => shown.field(
+                "gtk",
+                &format_args!("<indice {index}, {} octets>", key.len()),
+            ),
+            None => shown.field("gtk", &format_args!("aucune")),
+        };
+        shown.finish()
+    }
 }
 
 /// Lit les données de clé déchiffrées `data`.

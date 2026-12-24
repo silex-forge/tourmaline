@@ -20,9 +20,9 @@ stable_deref_trait = "1.2.1"
 byteorder = "1.5.1"
 bitflags = "1.3.2"
 cfg-if = "1.0.5"
-onyx-crypto = "0.16.1"
+onyx-crypto = "0.18.0"
 zeroize = "1.9.2"
-# Cryptographie : la famille `legacy` d'Onyx (0.16.1 désormais ; WPA2), par la famille
+# Cryptographie : la famille `legacy` d'Onyx (0.18.0 désormais ; WPA2), par la famille
 # RustCrypto qu'Onyx épingle.
 sha1 = "0.11.0"
 hmac = "0.13.0"
@@ -41,7 +41,7 @@ ctutils = "0.4.9"
 cpubits = "0.1.1"
 cpufeatures = "0.3.2"
 
-# TLS 1.3 (tourmaline-tls) : onyx-rustls d'Onyx 0.16.1, rustls et leur arbre,
+# TLS 1.3 (tourmaline-tls) : onyx-rustls d'Onyx 0.18.0, rustls et leur arbre,
 # revus par Onyx (docs/dependencies.md d'Onyx) ; webpki-roots, des données.
 aead = "0.6.1"
 aes-gcm = "0.11.1"
@@ -67,7 +67,7 @@ group = "0.14.0"
 hkdf = "0.13.0"
 num-traits = "0.2.19"
 once_cell = "1.21.4"
-onyx-rustls = "0.16.1"
+onyx-rustls = "0.18.0"
 p256 = "0.14.0"
 p384 = "0.14.0"
 pem-rfc7468 = "1.0.0"

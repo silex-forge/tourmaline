@@ -33,7 +33,7 @@ impl Profile {
     }
 
     fn accepts(&self, bss: &Bss) -> bool {
-        self.ssid == bss.ssid && self.security == bss.security && bss.security.is_supported()
+        self.ssid == bss.ssid && self.security == bss.security && bss.is_joinable()
     }
 }
 

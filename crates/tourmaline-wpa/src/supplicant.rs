@@ -6,7 +6,9 @@
 //! 2. message 3 : même ANonce, compteur de rejeu croissant, MIC valide —
 //!    sinon ignoré sans réponse ; données de clé déchiffrées par la KEK ;
 //!    élément RSN du point d'accès qui offre bien CCMP et PSK (sinon
-//!    échec : on ne se rabat jamais) ; GTK présente ;
+//!    échec : on ne se rabat jamais) et, si le pilote a rapporté celui de
+//!    la balise (`Bss::rsne`), identique à lui octet pour octet ; GTK
+//!    présente ;
 //! 3. message 4, puis pose des clés. Un message 3 répété ensuite reçoit le
 //!    message 4 de nouveau, **sans reposer les clés** (attaque KRACK).
 //!
@@ -39,6 +41,8 @@ pub trait NonceSource {
 
 struct Handshake {
     pmk: Pmk,
+    /// L'élément RSN de la balise, si le pilote l'a rapporté.
+    beacon_rsne: Option<alloc::vec::Vec<u8>>,
     aa: MacAddress,
     spa: MacAddress,
     anonce: Option<[u8; 32]>,
@@ -110,6 +114,7 @@ impl Handshake {
             key_len: 0,
             replay,
             nonce: [0; 32],
+            rsc: [0; 8],
             mic: [0; 16],
             data: alloc::vec::Vec::new(),
         };
@@ -144,6 +149,7 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
             key_len: 0,
             replay: frame.replay,
             nonce: hs.snonce,
+            rsc: [0; 8],
             mic: [0; 16],
             data: RSNE_WPA2_PSK_CCMP.to_vec(),
         };
@@ -160,7 +166,9 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
                 hs.last_replay = Some(frame.replay);
                 match install(&hs, frame, link) {
                     Ok(()) => (AuthStatus::Authenticated, State::Done(hs)),
-                    Err(()) => (AuthStatus::Failed, State::Running(hs)),
+                    // Fini pour de bon : un second message 3 ne doit pas
+                    // retrouver cette poignée et tenter une seconde pose.
+                    Err(()) => (AuthStatus::Failed, State::Idle),
                 }
             }
             State::Done(mut hs) if hs.accepts_msg3(frame, raw) => {
@@ -179,7 +187,8 @@ impl<N: NonceSource> Wpa2Supplicant<N> {
 }
 
 /// Déchiffre et vérifie les données du message 3, envoie le message 4 et
-/// pose les clés.
+/// pose les clés, avec le compteur de réception de la clé de groupe (le
+/// RSC du message 3, couvert par le MIC déjà vérifié).
 fn install(hs: &Handshake, frame: &KeyFrame, link: &mut dyn Link) -> Result<(), ()> {
     let ptk = hs.ptk.as_ref().ok_or(())?;
     let mut kek_bytes = *ptk.kek();
@@ -191,21 +200,39 @@ fn install(hs: &Handshake, frame: &KeyFrame, link: &mut dyn Link) -> Result<(), 
     if !rsne.supports_psk_ccmp() {
         return Err(());
     }
+    // IEEE 802.11, 12.7.6.4 : l'élément RSN du message 3, authentifié,
+    // doit être celui que la balise annonçait en clair, octet pour octet.
+    if let Some(seen) = hs.beacon_rsne.as_deref()
+        && found.rsne != Some(seen)
+    {
+        return Err(());
+    }
     let (index, gtk) = found.gtk.ok_or(())?;
     if gtk.len() != CCMP_KEY {
         return Err(());
     }
     hs.send_msg4(frame.replay, link);
+    // CCMP ne définit que six octets de compteur : les deux octets hauts
+    // du champ ne sont pas lus, quoi que le point d'accès y laisse.
+    let [r0, r1, r2, r3, r4, r5, _, _] = frame.rsc;
+    let group_rsc = u64::from_le_bytes([r0, r1, r2, r3, r4, r5, 0, 0]);
     link.wifi()
         .ok_or(())?
-        .install_keys(ptk.tk(), gtk, index)
+        .install_keys(ptk.tk(), gtk, index, group_rsc)
         .map_err(|_| ())
 }
 
 impl<N: NonceSource> Authenticator for Wpa2Supplicant<N> {
     fn begin(&mut self, _: Instant, own: MacAddress, bss: &Bss, passphrase: &Passphrase) {
+        // Une clé qui ne se dérive pas : pas de poignée de main (`step`
+        // rendra `Failed`), jamais une clé nulle.
+        let Ok(pmk) = Pmk::from_passphrase(passphrase, &bss.ssid) else {
+            self.state = State::Idle;
+            return;
+        };
         self.state = State::Running(Handshake {
-            pmk: Pmk::from_passphrase(passphrase, &bss.ssid),
+            pmk,
+            beacon_rsne: bss.rsne.clone(),
             aa: bss.bssid,
             spa: own,
             anonce: None,

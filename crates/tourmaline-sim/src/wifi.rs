@@ -30,7 +30,6 @@ use crate::lan::Lan;
 pub const RETRANSMIT_POLLS: u8 = 5;
 
 /// Un point d'accès imaginaire.
-#[derive(Debug)]
 pub struct AccessPoint {
     /// Ce que le balayage en montre.
     pub bss: Bss,
@@ -42,6 +41,19 @@ pub struct AccessPoint {
     pub options: ApOptions,
     passphrase: Option<Vec<u8>>,
     lan: Lan,
+}
+
+impl core::fmt::Debug for AccessPoint {
+    /// Sans la phrase (même d'essai : la règle vaut partout), ni le réseau
+    /// derrière.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("AccessPoint")
+            .field("bss", &self.bss)
+            .field("in_range", &self.in_range)
+            .field("accepts", &self.accepts)
+            .field("protected", &self.passphrase.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl AccessPoint {
@@ -66,7 +78,6 @@ enum Scan {
     Running(u8),
 }
 
-#[derive(Debug)]
 struct Air {
     mac: MacAddress,
     aps: Vec<AccessPoint>,
@@ -78,7 +89,26 @@ struct Air {
     eapol: VecDeque<Vec<u8>>,
     silent_polls: u8,
     installed: Option<([u8; 16], [u8; 16])>,
+    /// Poses de clés depuis le début.
+    installs: u32,
+    /// Le compteur de réception de la clé de groupe donné à la dernière pose.
+    group_rsc: Option<u64>,
     handshakes: u32,
+}
+
+impl core::fmt::Debug for Air {
+    /// Ni clés posées ni trames EAPOL en attente.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Air")
+            .field("mac", &self.mac)
+            .field("aps", &self.aps)
+            .field("association", &self.association)
+            .field("target", &self.target)
+            .field("keys_installed", &self.installed.is_some())
+            .field("installs", &self.installs)
+            .field("handshakes", &self.handshakes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Air {
@@ -147,7 +177,8 @@ impl Air {
         self.eapol.clear();
     }
 
-    /// Le point d'accès répète le message 1, ou abandonne.
+    /// Le point d'accès répète le message 1 (ou le message 3 s'il attend
+    /// le message 4), ou abandonne.
     fn tick_handshake(&mut self) {
         let Some(handshake) = self.handshake.as_mut() else {
             return;
@@ -160,8 +191,8 @@ impl Air {
             return;
         }
         self.silent_polls = 0;
-        match handshake.retransmit() {
-            Some(msg1) => self.eapol.push_back(msg1),
+        match handshake.resend() {
+            Some(again) => self.eapol.push_back(again),
             None => self.drop_association(),
         }
     }
@@ -194,6 +225,8 @@ impl SimWifi {
             eapol: VecDeque::new(),
             silent_polls: 0,
             installed: None,
+            installs: 0,
+            group_rsc: None,
             handshakes: 0,
         }));
         (
@@ -230,6 +263,19 @@ impl WifiHandle {
     #[must_use]
     pub fn handshakes(&self) -> u32 {
         self.air.borrow().handshakes
+    }
+
+    /// Nombre de poses de clés depuis le début.
+    #[must_use]
+    pub fn installs(&self) -> u32 {
+        self.air.borrow().installs
+    }
+
+    /// Le compteur de réception de la clé de groupe reçu à la dernière
+    /// pose de clés, s'il y en a eu une.
+    #[must_use]
+    pub fn group_rsc(&self) -> Option<u64> {
+        self.air.borrow().group_rsc
     }
 
     /// Clés posées dans la carte (TK, GTK).
@@ -370,12 +416,15 @@ impl Wifi for SimWifi {
         pairwise: &[u8],
         group: &[u8],
         _group_index: u8,
+        group_rsc: u64,
     ) -> Result<(), LinkError> {
         let tk = pairwise.try_into().map_err(|_| LinkError::Rejected)?;
         let gtk = group.try_into().map_err(|_| LinkError::Rejected)?;
         let mut air = self.air.borrow_mut();
         air.current().ok_or(LinkError::Down)?;
         air.installed = Some((tk, gtk));
+        air.installs = air.installs.saturating_add(1);
+        air.group_rsc = Some(group_rsc);
         Ok(())
     }
 }

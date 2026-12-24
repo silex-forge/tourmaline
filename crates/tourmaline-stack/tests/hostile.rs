@@ -75,7 +75,7 @@ fn hostile_frame(rng: &mut Rng) -> Vec<u8> {
 #[test]
 fn hostile_frames_never_make_the_stack_panic() {
     let mut rng = Rng(0x7041_524d_414c_494e);
-    let mut stack = Stack::new(MAC, 1);
+    let mut stack = Stack::new(MAC, Box::new(|out: &mut [u8]| out.fill(0x5a)));
     let mut link = Sink::default();
     stack.start(Instant::from_millis(0));
     for round in 0..2_000_u64 {
@@ -93,7 +93,7 @@ fn hostile_frames_never_make_the_stack_panic() {
 
 #[test]
 fn received_frames_are_bounded_and_dropped_when_stopped() {
-    let mut stack = Stack::new(MAC, 1);
+    let mut stack = Stack::new(MAC, Box::new(|out: &mut [u8]| out.fill(0x5a)));
     let mut link = Sink::default();
     // Arrêtée, la pile n'accepte rien.
     stack.deliver(&[0; 60]);

@@ -12,8 +12,10 @@ publish.workspace = true
 onyx-rustls.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true
+tourmaline-link.workspace = true
 tourmaline-stack.workspace = true
 webpki-roots.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 # Essai sur l'hôte : le serveur HTTPS du réseau simulé, `rustls` avec `std`,

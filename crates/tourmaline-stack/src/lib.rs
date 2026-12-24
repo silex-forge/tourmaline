@@ -4,10 +4,18 @@
 //! - client DHCPv4 : adresse, préfixe, passerelle et serveurs DNS posés
 //!   dans l'interface dès l'accusé du serveur, retirés à l'expiration du
 //!   bail ;
-//! - résolveur DNS (enregistrements A) vers les serveurs donnés par DHCP,
-//!   au plus [`MAX_QUERIES`] questions en cours ;
+//! - résolveur DNS propre (enregistrements A, module `dns`) vers les
+//!   serveurs donnés par DHCP, au plus [`MAX_QUERIES`] questions en cours ;
+//!   identifiant et port source de chaque question tirés de l'entropie de
+//!   l'appelant, réponse prise seulement si elle vient d'un serveur DNS
+//!   du bail (n'importe lequel, pas seulement celui interrogé en dernier :
+//!   un serveur lent peut répondre après le passage au suivant) par son
+//!   port 53, et porte l'identifiant et la question ; une question se
+//!   rend d'elle-même : oubliée à la demande ([`Stack::forget_query`]), ou
+//!   [`DNS_UNREAD_MS`] après son issue si personne ne la lit ;
 //! - client TCP : au plus [`MAX_TCP`] connexions, tampons de
-//!   [`TCP_BUFFER`] octets dans chaque sens ;
+//!   [`TCP_BUFFER`] octets dans chaque sens, port local et numéro de
+//!   séquence tirés de la même entropie, délais bornés (module `tcp`) ;
 //! - les trames viennent du gestionnaire ([`IpLayer::deliver`]) et partent
 //!   par le pilote de lien qu'il prête à chaque [`IpLayer::poll`].
 //!
@@ -17,10 +25,16 @@
 
 extern crate alloc;
 
+mod dns;
 mod tcp;
 
-pub use tcp::{MAX_TCP, TCP_BUFFER, TcpError, TcpId, TcpState};
+pub use dns::MAX_ADDRESSES;
+pub use tcp::{
+    MAX_TCP, TCP_BUFFER, TCP_CLOSE_GRACE_MS, TCP_KEEP_ALIVE_MS, TCP_TIMEOUT_MS, TcpError, TcpId,
+    TcpState,
+};
 
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -28,9 +42,9 @@ use core::net::Ipv4Addr;
 
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{dhcpv4, dns};
+use smoltcp::socket::{dhcpv4, udp};
 use smoltcp::time::Instant as SmolInstant;
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Cidr};
+use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Cidr};
 use tourmaline_link::{Instant, Link, MAX_FRAME, MacAddress};
 use tourmaline_manager::{AddressEvent, IpLayer, Ipv4Config};
 
@@ -39,6 +53,41 @@ pub const MAX_QUERIES: usize = 8;
 /// Trames reçues gardées au plus entre deux [`IpLayer::poll`] ; au-delà,
 /// les plus récentes sont perdues (comme une carte pleine).
 pub const MAX_PENDING_FRAMES: usize = 64;
+
+/// Attente, en millisecondes, après chaque envoi d'une question à un
+/// serveur DNS : trois envois, puis le serveur suivant ; tous les serveurs
+/// essayés, la question échoue (7 s par serveur).
+pub const DNS_WAITS_MS: [u64; 3] = [1_000, 2_000, 4_000];
+/// Durée, en millisecondes, pendant laquelle l'issue d'une question
+/// (adresses ou échec) attend d'être lue par [`Stack::resolution`] ; passé
+/// ce délai elle est oubliée, et la place rendue.
+pub const DNS_UNREAD_MS: u64 = 30_000;
+/// Port des serveurs DNS.
+const DNS_PORT: u16 = 53;
+/// Premier port source d'une question (plage éphémère, jusqu'à 65 535).
+const DNS_FIRST_PORT: u16 = 49_152;
+/// Tirages au plus pour trouver un port source libre.
+const DNS_PORT_DRAWS: usize = 16;
+/// Taille des datagrammes DNS reçus gardés pour une question (quatre au
+/// plus) : une rafale de faux n'en retient pas davantage.
+const DNS_RECEIVE: usize = 2_048;
+/// Taille d'une question (un nom de 255 octets, son en-tête, sa fin).
+const DNS_SEND: usize = 300;
+
+/// Une source d'octets imprévisibles : sous Silex, l'entropie du noyau.
+/// Tout ce qu'un pair hors du chemin doit ne pas deviner en sort :
+/// identifiant et port source des questions DNS, port local et numéro de
+/// séquence initial des connexions TCP, identifiants DHCP.
+pub trait Entropy {
+    /// Remplit `out` d'octets imprévisibles.
+    fn fill(&mut self, out: &mut [u8]);
+}
+
+impl<F: FnMut(&mut [u8])> Entropy for F {
+    fn fill(&mut self, out: &mut [u8]) {
+        self(out);
+    }
+}
 
 /// Pourquoi une résolution ne peut pas commencer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +108,7 @@ pub struct QueryId {
 }
 
 /// Où en est une résolution.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Resolution {
     /// Pas encore de réponse.
     Pending,
@@ -69,52 +118,86 @@ pub enum Resolution {
     NotFound,
 }
 
-struct Live {
+impl core::fmt::Debug for Resolution {
+    /// Le nombre d'adresses seulement : `Debug` est ce qui part dans un
+    /// journal, et les adresses trouvées disent à qui la machine parle.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Resolution::Pending => f.write_str("Pending"),
+            Resolution::Found(found) => write!(f, "Found(<{} adresses>)", found.len()),
+            Resolution::NotFound => f.write_str("NotFound"),
+        }
+    }
+}
+
+/// Une question DNS : en cours (`socket` ouverte) ou finie (`outcome`).
+struct Query {
     serial: u64,
-    handle: dns::QueryHandle,
+    /// La socket UDP de la question, à son port tiré ; rendue dès l'issue.
+    socket: Option<SocketHandle>,
+    /// La question envoyée, entière : les réponses lui sont comparées.
+    packet: Vec<u8>,
+    /// Rang du serveur interrogé.
+    server: usize,
+    /// Envois déjà faits à ce serveur.
+    sends: usize,
+    /// Quand renvoyer, ou passer au serveur suivant.
+    next_at: Instant,
+    outcome: Option<Resolution>,
+    /// Quand l'issue a été connue : elle attend d'être lue jusqu'à
+    /// [`DNS_UNREAD_MS`] plus tard.
+    settled_at: Instant,
 }
 
 /// La couche IP d'une interface.
 pub struct Stack {
     mac: MacAddress,
-    seed: u64,
+    entropy: Box<dyn Entropy>,
+    /// L'instant du dernier [`IpLayer::poll`].
+    now: Instant,
     iface: Option<Interface>,
     sockets: SocketSet<'static>,
     dhcp: SocketHandle,
-    dns: SocketHandle,
-    queries: Vec<Option<Live>>,
+    /// Les serveurs DNS du bail.
+    dns_servers: Vec<Ipv4Addr>,
+    queries: Vec<Option<Query>>,
     serial: u64,
     received: VecDeque<Vec<u8>>,
     active: bool,
     configured: bool,
     tcp: Vec<Option<tcp::Slot>>,
-    next_port: u16,
 }
 
 impl Stack {
-    /// La couche IP de la carte `mac`. `seed` doit être imprévisible (il
-    /// tire les numéros de transaction DHCP et DNS et les numéros de
-    /// séquence TCP) : sous Silex, il vient de l'entropie du noyau.
+    /// La couche IP de la carte `mac`. `entropy` doit être imprévisible :
+    /// identifiants et ports DNS, ports et numéros de séquence TCP,
+    /// identifiants DHCP en sortent ; sous Silex, c'est l'entropie du
+    /// noyau.
     #[must_use]
-    pub fn new(mac: MacAddress, seed: u64) -> Self {
+    pub fn new(mac: MacAddress, entropy: Box<dyn Entropy>) -> Self {
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = sockets.add(dhcpv4::Socket::new());
-        let dns = sockets.add(new_dns_socket());
         Self {
             mac,
-            seed,
+            entropy,
+            now: Instant::from_millis(0),
             iface: None,
             sockets,
             dhcp,
-            dns,
+            dns_servers: Vec::new(),
             queries: (0..MAX_QUERIES).map(|_| None).collect(),
             serial: 0,
             received: VecDeque::new(),
             active: false,
             configured: false,
             tcp: (0..MAX_TCP).map(|_| None).collect(),
-            next_port: tcp::FIRST_PORT,
         }
+    }
+
+    /// L'instant du dernier [`IpLayer::poll`] : l'heure de la pile.
+    #[must_use]
+    pub fn now(&self) -> Instant {
+        self.now
     }
 
     /// Trames reçues pas encore traitées.
@@ -123,76 +206,177 @@ impl Stack {
         self.received.len()
     }
 
-    /// Commence la résolution de `name` (enregistrements A).
+    /// Commence la résolution de `name` (enregistrements A). La question
+    /// part au premier serveur DNS du bail, trois fois au plus
+    /// ([`DNS_WAITS_MS`]), puis aux suivants.
     ///
     /// # Errors
-    /// [`ResolveError`] sans adresse, pour un nom invalide, ou si trop de
-    /// questions sont en cours.
+    /// [`ResolveError`] sans adresse ni serveur, pour un nom invalide, ou
+    /// si trop de questions sont en cours.
     pub fn resolve(&mut self, name: &str) -> Result<QueryId, ResolveError> {
-        if !self.configured {
+        if !self.configured || self.dns_servers.is_empty() {
             return Err(ResolveError::NotConnected);
         }
-        let iface = self.iface.as_mut().ok_or(ResolveError::NotConnected)?;
         let slot = self
             .queries
             .iter()
             .position(Option::is_none)
             .ok_or(ResolveError::Busy)?;
-        let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
-        let handle = socket
-            .start_query(iface.context(), name, DnsQueryType::A)
-            .map_err(|error| match error {
-                dns::StartQueryError::NoFreeSlot => ResolveError::Busy,
-                _ => ResolveError::InvalidName,
-            })?;
+        let mut id = [0_u8; 2];
+        self.entropy.fill(&mut id);
+        let packet =
+            dns::encode_query(u16::from_be_bytes(id), name).ok_or(ResolveError::InvalidName)?;
+        let socket = self.open_query_socket().ok_or(ResolveError::Busy)?;
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
         if let Some(entry) = self.queries.get_mut(slot) {
-            *entry = Some(Live { serial, handle });
+            *entry = Some(Query {
+                serial,
+                socket: Some(socket),
+                packet,
+                server: 0,
+                sends: 0,
+                // Envoyée au prochain tour, par `drive_queries`.
+                next_at: self.now,
+                outcome: None,
+                settled_at: self.now,
+            });
         }
         Ok(QueryId { slot, serial })
     }
 
+    /// Une socket UDP à un port source tiré de l'entropie.
+    fn open_query_socket(&mut self) -> Option<SocketHandle> {
+        let mut socket = udp::Socket::new(
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 4], vec![0; DNS_RECEIVE]),
+            udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 1], vec![0; DNS_SEND]),
+        );
+        for _ in 0..DNS_PORT_DRAWS {
+            let mut draw = [0_u8; 2];
+            self.entropy.fill(&mut draw);
+            let port = DNS_FIRST_PORT | u16::from_be_bytes(draw);
+            let taken = self.queries.iter().flatten().any(|query| {
+                query.socket.is_some_and(|handle| {
+                    self.sockets.get::<udp::Socket>(handle).endpoint().port == port
+                })
+            });
+            if !taken && socket.bind(port).is_ok() {
+                return Some(self.sockets.add(socket));
+            }
+        }
+        None
+    }
+
     /// Où en est la question `query`. Une fois la réponse rendue, la
-    /// question est oubliée.
+    /// question est oubliée ; une réponse que personne ne lit l'est aussi,
+    /// [`DNS_UNREAD_MS`] après son arrivée (elle rend alors `NotFound`).
     pub fn resolution(&mut self, query: QueryId) -> Resolution {
         let Some(entry) = self.queries.get_mut(query.slot) else {
             return Resolution::NotFound;
         };
-        let handle = match entry {
-            Some(live) if live.serial == query.serial => live.handle,
-            _ => return Resolution::NotFound,
-        };
-        let socket = self.sockets.get_mut::<dns::Socket>(self.dns);
-        match socket.get_query_result(handle) {
-            Err(dns::GetQueryResultError::Pending) => Resolution::Pending,
-            Err(dns::GetQueryResultError::Failed) => {
-                *entry = None;
-                Resolution::NotFound
-            }
-            Ok(addresses) => {
-                *entry = None;
-                let found: Vec<Ipv4Addr> = addresses
-                    .iter()
-                    .map(|address| match address {
-                        IpAddress::Ipv4(v4) => *v4,
-                    })
-                    .collect();
-                if found.is_empty() {
-                    Resolution::NotFound
-                } else {
-                    Resolution::Found(found)
+        match entry {
+            Some(live) if live.serial == query.serial => match live.outcome.take() {
+                Some(outcome) => {
+                    *entry = None;
+                    outcome
                 }
+                None => Resolution::Pending,
+            },
+            _ => Resolution::NotFound,
+        }
+    }
+
+    /// Oublie la question `query`, en cours ou finie : sa place est rendue
+    /// tout de suite. À appeler quand la réponse n'intéresse plus (demande
+    /// annulée, client disparu).
+    pub fn forget_query(&mut self, query: QueryId) {
+        let Some(entry) = self.queries.get_mut(query.slot) else {
+            return;
+        };
+        if entry
+            .as_ref()
+            .is_some_and(|live| live.serial == query.serial)
+            && let Some(handle) = entry.take().and_then(|live| live.socket)
+        {
+            self.sockets.remove(handle);
+        }
+    }
+
+    /// Lit les réponses reçues et (ré)envoie les questions dues.
+    fn drive_queries(&mut self) {
+        let now = self.now;
+        for entry in &mut self.queries {
+            let Some(query) = entry.as_mut() else {
+                continue;
+            };
+            let Some(handle) = query.socket else {
+                // Finie : son issue attend d'être lue, pas sans fin.
+                if now.millis_since(query.settled_at) >= DNS_UNREAD_MS {
+                    *entry = None;
+                }
+                continue;
+            };
+            let socket = self.sockets.get_mut::<udp::Socket>(handle);
+            let mut answer = None;
+            while let Ok((data, from)) = socket.recv() {
+                // D'un serveur du bail, par son port DNS : rien d'autre
+                // n'est lu.
+                let from_server = from.endpoint.port == DNS_PORT
+                    && self
+                        .dns_servers
+                        .iter()
+                        .any(|server| IpAddress::Ipv4(*server) == from.endpoint.addr);
+                if from_server && answer.is_none() {
+                    answer = dns::parse_response(&query.packet, data);
+                }
+            }
+            let mut next_server = false;
+            match answer {
+                Some(dns::Answer::Addresses(found)) if !found.is_empty() => {
+                    query.outcome = Some(Resolution::Found(found));
+                }
+                Some(dns::Answer::Addresses(_) | dns::Answer::NoSuchName) => {
+                    query.outcome = Some(Resolution::NotFound);
+                }
+                Some(dns::Answer::Unusable) => next_server = true,
+                None => {}
+            }
+            if query.outcome.is_none() && (next_server || now >= query.next_at) {
+                if next_server || query.sends >= DNS_WAITS_MS.len() {
+                    query.server = query.server.saturating_add(1);
+                    query.sends = 0;
+                }
+                match (
+                    self.dns_servers.get(query.server),
+                    DNS_WAITS_MS.get(query.sends),
+                ) {
+                    (Some(server), Some(wait)) => {
+                        // Tampon plein (le précédent envoi attend la
+                        // résolution ARP) : l'envoi compte quand même.
+                        let _ = socket.send_slice(
+                            &query.packet,
+                            IpEndpoint::new(IpAddress::Ipv4(*server), DNS_PORT),
+                        );
+                        query.sends = query.sends.saturating_add(1);
+                        query.next_at = now.plus_millis(*wait);
+                    }
+                    _ => query.outcome = Some(Resolution::NotFound),
+                }
+            }
+            if query.outcome.is_some() {
+                query.settled_at = now;
+                query.socket = None;
+                self.sockets.remove(handle);
             }
         }
     }
 
     fn forget_queries(&mut self) {
         for entry in &mut self.queries {
-            *entry = None;
+            if let Some(handle) = entry.take().and_then(|query| query.socket) {
+                self.sockets.remove(handle);
+            }
         }
-        self.sockets.remove(self.dns);
-        self.dns = self.sockets.add(new_dns_socket());
     }
 
     fn clear_address(&mut self) {
@@ -200,6 +384,7 @@ impl Stack {
             iface.update_ip_addrs(|addrs| addrs.clear());
             iface.routes_mut().remove_default_ipv4_route();
         }
+        self.dns_servers.clear();
         self.configured = false;
     }
 
@@ -217,21 +402,10 @@ impl Stack {
                 let _ = routes.add_default_ipv4_route(router);
             }
         }
-        let servers: Vec<IpAddress> = config
-            .dns_servers
-            .iter()
-            .map(|server| IpAddress::Ipv4(*server))
-            .collect();
-        self.sockets
-            .get_mut::<dns::Socket>(self.dns)
-            .update_servers(&servers);
+        self.dns_servers = config.dns_servers.iter().copied().collect();
         self.configured = true;
         to_config(config.address, config.router, &config.dns_servers)
     }
-}
-
-fn new_dns_socket() -> dns::Socket<'static> {
-    dns::Socket::new(&[], (0..MAX_QUERIES).map(|_| None).collect::<Vec<_>>())
 }
 
 fn to_config(cidr: Ipv4Cidr, router: Option<Ipv4Addr>, dns: &[Ipv4Addr]) -> Ipv4Config {
@@ -272,6 +446,7 @@ impl IpLayer for Stack {
         if !self.active {
             return None;
         }
+        self.now = now;
         let timestamp = smol_instant(now);
         let mut port = Port {
             received: &mut self.received,
@@ -279,11 +454,16 @@ impl IpLayer for Stack {
         };
         let iface = self.iface.get_or_insert_with(|| {
             let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(self.mac.0)));
-            config.random_seed = self.seed;
+            // Le générateur de `smoltcp` ne sert plus qu'aux identifiants
+            // DHCP.
+            let mut seed = [0_u8; 8];
+            self.entropy.fill(&mut seed);
+            config.random_seed = u64::from_le_bytes(seed);
             Interface::new(config, &mut port, timestamp)
         });
         iface.poll(timestamp, &mut port, &mut self.sockets);
         self.reap_connections();
+        self.drive_queries();
         let event = match self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp).poll() {
             None => None,
             Some(dhcpv4::Event::Configured(config)) => {

@@ -25,8 +25,19 @@ use core::fmt;
 pub const MAX_FRAME: usize = 1514;
 
 /// Adresse matérielle (MAC) de 48 bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+///
+/// `Debug` — ce qui part dans un journal — n'en montre que la moitié
+/// « fabricant » : l'adresse d'une borne situe un lieu, celle d'une carte
+/// désigne une machine. `Display` la montre entière, pour l'interface.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct MacAddress(pub [u8; 6]);
+
+impl fmt::Debug for MacAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let [a, b, c, ..] = self.0;
+        write!(f, "MacAddress({a:02x}:{b:02x}:{c:02x}:**:**:**)")
+    }
+}
 
 impl MacAddress {
     /// L'adresse de diffusion.
@@ -143,8 +154,11 @@ impl fmt::Display for Ssid {
 }
 
 impl fmt::Debug for Ssid {
+    /// La longueur seulement : `Debug` est ce qui part dans un journal, et
+    /// le nom d'un réseau dit où est la machine. `Display` montre le nom,
+    /// pour l'interface.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Ssid(\"{self}\")")
+        write!(f, "Ssid(<{} octets>)", self.len)
     }
 }
 
@@ -176,6 +190,36 @@ impl Security {
     pub fn is_supported(self) -> bool {
         matches!(self, Security::Open | Security::Wpa2Personal)
     }
+
+    /// Vrai si rejoindre un réseau de cette sécurité exige de connaître
+    /// l'élément RSN de sa balise ([`Bss::rsne`]) : dès WPA3, plusieurs
+    /// suites se négocient, et ce que le point d'accès annonçait en clair
+    /// doit pouvoir être comparé à ce que la poignée de main authentifie,
+    /// sinon un attaquant choisit la plus faible. En WPA2-Personnel,
+    /// Tourmaline n'accepte que CCMP et la clé partagée : il n'y a rien
+    /// vers quoi déclasser, et l'élément peut manquer (c'est alors dit :
+    /// « sécurité annoncée non vérifiable »).
+    #[must_use]
+    pub fn requires_rsne(self) -> bool {
+        matches!(self, Security::Wpa3Personal | Security::Enterprise)
+    }
+
+    /// Vrai si cette sécurité vaut au moins `stored`, celle sous laquelle
+    /// un réseau est connu : la même, ou une plus forte (ouvert, puis WEP,
+    /// puis WPA2-Personnel, puis WPA3-Personnel ou 802.1X).
+    #[must_use]
+    pub fn is_no_weaker_than(self, stored: Security) -> bool {
+        self == stored || self.rank() > stored.rank()
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Security::Open => 0,
+            Security::Wep => 1,
+            Security::Wpa2Personal => 2,
+            Security::Wpa3Personal | Security::Enterprise => 3,
+        }
+    }
 }
 
 /// Un point d'accès vu au balayage (« basic service set »).
@@ -191,6 +235,23 @@ pub struct Bss {
     pub signal_dbm: i8,
     /// Sécurité annoncée.
     pub security: Security,
+    /// L'élément RSN de la balise ou de la réponse de sonde, entier
+    /// (identifiant 48 et longueur compris), si le pilote le rapporte. Le
+    /// supplicant exige alors que le message 3 de la poignée de main porte
+    /// le même, octet pour octet (IEEE 802.11, 12.7.6.4) : ce que le point
+    /// d'accès annonçait en clair ne peut pas avoir été réécrit en route.
+    /// `None` : seule l'offre de CCMP et de PSK est exigée du message 3.
+    pub rsne: Option<Vec<u8>>,
+}
+
+impl Bss {
+    /// Vrai si Tourmaline peut rejoindre ce point d'accès : sécurité prise
+    /// en charge, et élément RSN connu quand elle l'exige
+    /// ([`Security::requires_rsne`]).
+    #[must_use]
+    pub fn is_joinable(&self) -> bool {
+        self.security.is_supported() && (self.rsne.is_some() || !self.security.requires_rsne())
+    }
 }
 
 /// Type d'un lien.
@@ -283,6 +344,14 @@ pub trait Wifi {
     /// (`group`, d'indice `group_index`). Le lien porte ensuite des données
     /// chiffrées.
     ///
+    /// `group_rsc` est le compteur de réception de la clé de groupe donné
+    /// par le message 3 (IEEE 802.11, 12.7.2 : le dernier numéro de paquet
+    /// que le point d'accès a émis sous cette clé, six octets pour CCMP,
+    /// lus en petit-boutiste). Le pilote doit en faire le point de départ
+    /// de son contrôle de rejeu : une trame de diffusion dont le numéro de
+    /// paquet ne le dépasse pas a été captée avant notre arrivée, et doit
+    /// être jetée.
+    ///
     /// # Errors
     /// [`LinkError::Rejected`] si la carte refuse les clés.
     fn install_keys(
@@ -290,6 +359,7 @@ pub trait Wifi {
         pairwise: &[u8],
         group: &[u8],
         group_index: u8,
+        group_rsc: u64,
     ) -> Result<(), LinkError>;
 }
 

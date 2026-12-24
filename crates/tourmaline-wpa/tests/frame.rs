@@ -22,6 +22,7 @@ fn sample() -> KeyFrame {
         key_len: 16,
         replay: 7,
         nonce: [0x11; 32],
+        rsc: [9, 8, 7, 6, 5, 4, 0, 0],
         mic: [0; 16],
         data: vec![1, 2, 3],
     }

@@ -23,8 +23,8 @@ mod profile;
 mod secret;
 
 pub use manager::{
-    AddressEvent, AuthStatus, Authenticator, Event, IpLayer, Ipv4Config, Manager, OpenOnly,
-    PassphraseRequest, Status,
+    AddressEvent, Announcement, AuthStatus, Authenticator, ConnectError, Event, IpLayer,
+    Ipv4Config, Manager, OpenOnly, PassphraseRequest, Status,
 };
 pub use profile::{Profile, Profiles, choose_network};
 pub use secret::{

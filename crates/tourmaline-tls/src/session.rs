@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::plain::Plain;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, InsufficientSizeError};
@@ -94,6 +95,9 @@ pub enum TlsError {
     RevocationListNotYetValid,
     /// Le serveur a mis fin par une alerte.
     PeerAlert,
+    /// La session n'était pas ouverte à l'échéance de
+    /// [`crate::HANDSHAKE_TIMEOUT_MS`] : serveur injoignable ou muet.
+    TimedOut,
     /// Le protocole a été violé, ou la connexion TCP a cédé.
     Protocol,
 }
@@ -151,9 +155,9 @@ pub struct TlsSession {
     /// Octets chiffrés à envoyer.
     outgoing: Vec<u8>,
     /// Texte clair reçu, pas encore lu.
-    plain_in: Vec<u8>,
+    plain_in: Plain,
     /// Texte clair écrit, pas encore chiffré.
-    plain_out: Vec<u8>,
+    plain_out: Plain,
     /// Fermeture demandée, pas encore envoyée.
     closing: bool,
     state: TlsState,
@@ -184,8 +188,8 @@ impl TlsSession {
             conn,
             incoming: Vec::new(),
             outgoing: Vec::new(),
-            plain_in: Vec::new(),
-            plain_out: Vec::new(),
+            plain_in: Plain::new(),
+            plain_out: Plain::new(),
             closing: false,
             state: TlsState::Handshaking,
         };
@@ -209,7 +213,8 @@ impl TlsSession {
     /// tant que [`Self::pending`] dépasse [`PLAIN_BACKLOG`], et de les donner
     /// par petits morceaux : tout `tls` est tenu le temps de l'appel. Si
     /// `rustls` en garde ensuite plus d'[`INCOMING_LIMIT`] (message de
-    /// poignée de main émietté), la session échoue.
+    /// poignée de main émietté), la session échoue — sans alerte TLS : rien
+    /// n'est envoyé au serveur, la connexion est simplement à couper.
     pub fn received(&mut self, tls: &[u8]) {
         if self.is_live() {
             self.incoming.extend_from_slice(tls);
@@ -231,18 +236,19 @@ impl TlsSession {
     /// Écrit du texte clair : chiffré dès que la session est ouverte.
     pub fn write(&mut self, plain: &[u8]) {
         if self.is_live() && !self.closing {
-            self.plain_out.extend_from_slice(plain);
+            self.plain_out.push(plain);
             self.process();
         }
     }
 
     /// Lit le texte clair reçu dans `out` ; rend le nombre d'octets lus.
     pub fn read(&mut self, out: &mut [u8]) -> usize {
-        let n = out.len().min(self.plain_in.len());
-        if let (Some(to), Some(from)) = (out.get_mut(..n), self.plain_in.get(..n)) {
+        let from = self.plain_in.head(out.len());
+        let n = from.len();
+        if let Some(to) = out.get_mut(..n) {
             to.copy_from_slice(from);
         }
-        self.plain_in.drain(..n);
+        self.plain_in.consume(n);
         n
     }
 
@@ -259,6 +265,13 @@ impl TlsSession {
     pub fn transport_lost(&mut self) {
         if self.is_live() {
             self.state = TlsState::Failed(TlsError::Protocol);
+        }
+    }
+
+    /// L'échéance de la poignée de main est passée.
+    pub(crate) fn timed_out(&mut self) {
+        if self.is_live() {
+            self.state = TlsState::Failed(TlsError::TimedOut);
         }
     }
 
@@ -322,7 +335,7 @@ impl TlsSession {
             Ok(ConnectionState::ReadTraffic(mut traffic)) => {
                 while let Some(record) = traffic.next_record() {
                     match record {
-                        Ok(record) => self.plain_in.extend_from_slice(record.payload),
+                        Ok(record) => self.plain_in.push(record.payload),
                         Err(error) => {
                             failure = Some(error);
                             break;
@@ -350,15 +363,15 @@ impl TlsSession {
                 self.state = TlsState::Open;
                 let mut progress = false;
                 while !self.plain_out.is_empty() {
-                    let n = self.plain_out.len().min(PLAIN_CHUNK);
-                    let chunk = self.plain_out.get(..n).unwrap_or(&[]);
+                    let chunk = self.plain_out.head(PLAIN_CHUNK);
+                    let n = chunk.len();
                     if encrypt_record(&mut self.outgoing, |room| write.encrypt(chunk, room))
                         .is_err()
                     {
                         self.state = TlsState::Failed(TlsError::Protocol);
                         return false;
                     }
-                    self.plain_out.drain(..n);
+                    self.plain_out.consume(n);
                     progress = true;
                 }
                 if self.closing {

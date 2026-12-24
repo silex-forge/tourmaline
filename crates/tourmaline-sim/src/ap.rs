@@ -29,12 +29,15 @@ pub struct ApOptions {
     /// Un autre élément RSN dans le message 3 (repli forcé).
     pub msg3_rsne: Option<Vec<u8>>,
     /// Le message 3 d'un vrai point d'accès : version EAPOL 2 et compteur
-    /// de séquence de la GTK (RSC) non nul, couverts par le MIC.
+    /// de séquence de la GTK (RSC) non nul, couverts par le MIC. Les deux
+    /// octets hauts du champ, que CCMP ne définit pas, n'y sont pas nuls.
     pub real_world_msg3: bool,
+    /// Messages 4 perdus en route avant que le point d'accès en voie un :
+    /// il répète alors le message 3.
+    pub lose_msg4: u8,
 }
 
 /// Le côté point d'accès d'une poignée de main.
-#[derive(Debug)]
 pub struct ApHandshake {
     pmk: Pmk,
     aa: MacAddress,
@@ -47,6 +50,18 @@ pub struct ApHandshake {
     retransmits: u8,
     options: ApOptions,
     last_msg3: Option<KeyFrame>,
+    lost_msg4: u8,
+}
+
+impl core::fmt::Debug for ApHandshake {
+    /// Ni clé ni nonce : où en est la poignée de main, rien de plus.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ApHandshake")
+            .field("replay", &self.replay)
+            .field("complete", &self.complete)
+            .field("retransmits", &self.retransmits)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ApHandshake {
@@ -61,8 +76,9 @@ impl ApHandshake {
         options: ApOptions,
     ) -> Self {
         let pmk = Passphrase::new(passphrase)
-            .map(|p| Pmk::from_passphrase(&p, ssid))
-            .unwrap_or_else(|_| Pmk::from_bytes([0; 32]));
+            .ok()
+            .and_then(|p| Pmk::from_passphrase(&p, ssid).ok())
+            .unwrap_or_else(|| Pmk::from_bytes([0; 32]));
         let mut anonce = [0; 32];
         for (i, byte) in anonce.iter_mut().enumerate() {
             *byte = aa.0.get(i % 6).copied().unwrap_or(0) ^ u8::try_from(i).unwrap_or(0) ^ 0xa5;
@@ -79,6 +95,7 @@ impl ApHandshake {
             retransmits: 0,
             options,
             last_msg3: None,
+            lost_msg4: 0,
         }
     }
 
@@ -117,6 +134,7 @@ impl ApHandshake {
             key_len: 16,
             replay: self.replay,
             nonce: self.anonce,
+            rsc: [0; 8],
             mic: [0; 16],
             data: Vec::new(),
         })
@@ -140,6 +158,20 @@ impl ApHandshake {
         Some(self.msg1())
     }
 
+    /// Ce qu'un point d'accès répète faute de réponse : le message 3 s'il
+    /// attend le message 4, sinon le message 1 ; `None` une fois les
+    /// répétitions épuisées.
+    pub fn resend(&mut self) -> Option<Vec<u8>> {
+        if self.ptk.is_none() || self.complete {
+            return self.retransmit();
+        }
+        if self.retransmits >= MAX_RETRANSMITS {
+            return None;
+        }
+        self.retransmits = self.retransmits.saturating_add(1);
+        self.repeat_msg3()
+    }
+
     /// Une trame de la station ; rend la réponse s'il y en a une.
     pub fn on_frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         let (source, payload) = eapol_payload(frame)?;
@@ -160,6 +192,10 @@ impl ApHandshake {
             .is_exactly(KeyInfo::VERSION_2 | KeyInfo::PAIRWISE | KeyInfo::MIC | KeyInfo::SECURE)
         {
             let ptk = self.ptk.as_ref()?;
+            if self.lost_msg4 < self.options.lose_msg4 {
+                self.lost_msg4 = self.lost_msg4.saturating_add(1);
+                return None;
+            }
             self.complete = key.verify(ptk.kck());
             None
         } else {
@@ -202,6 +238,7 @@ impl ApHandshake {
             key_len: 16,
             replay: self.replay,
             nonce: self.options.msg3_anonce.unwrap_or(self.anonce),
+            rsc: [0; 8],
             mic: [0; 16],
             data: wrapped,
         };
@@ -219,7 +256,7 @@ impl ApHandshake {
             *eapol.first_mut()? = 2;
             eapol
                 .get_mut(65..73)?
-                .copy_from_slice(&[0x2a, 0x01, 0, 0, 0, 0, 0, 0]);
+                .copy_from_slice(&[0x2a, 0x01, 0, 0, 0, 0, 0x5a, 0xa5]);
             sign_raw(eapol, ptk.kck());
         }
         self.ptk = Some(ptk);

@@ -6,7 +6,8 @@
 //!   ([`AccessPoint`]) qu'on met à portée ou non ;
 //! - [`ApHandshake`] : le côté point d'accès de la poignée de main WPA2,
 //!   capable des fautes d'un attaquant ([`ApOptions`]) ;
-//! - [`CounterNonces`] : des nonces prévisibles, pour les essais seulement.
+//! - [`CounterNonces`], [`SeededEntropy`] : des nonces et une entropie
+//!   prévisibles, pour les essais seulement.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -19,5 +20,7 @@ mod wifi;
 
 pub use ap::{ApHandshake, ApOptions, CounterNonces, MAX_RETRANSMITS};
 pub use ethernet::{EthernetHandle, SimEthernet};
-pub use lan::{Counters, Echo, Lan, LanConfig, TcpService};
+pub use lan::{
+    CAPTURED, Counters, Echo, Lan, LanConfig, Lingering, Mute, SeededEntropy, TcpService,
+};
 pub use wifi::{AccessPoint, RETRANSMIT_POLLS, SimWifi, WifiHandle};

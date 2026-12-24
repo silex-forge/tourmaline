@@ -63,8 +63,17 @@ impl fmt::Debug for Passphrase {
 }
 
 /// Nom sous lequel un secret est gardé dans le magasin.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// `Debug` n'en montre que la longueur : le nom porte celui du réseau, en
+/// hexadécimal.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SecretId(String);
+
+impl fmt::Debug for SecretId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecretId(<{} octets>)", self.0.len())
+    }
+}
 
 impl SecretId {
     /// Le secret du réseau Wi-Fi `ssid` : `tourmaline/wifi/<ssid en hexa>`.

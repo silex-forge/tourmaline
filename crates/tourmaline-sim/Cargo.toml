@@ -14,10 +14,8 @@ heapless = { version = "=0.9.4", default-features = false }
 smoltcp.workspace = true
 tourmaline-link.workspace = true
 tourmaline-manager.workspace = true
-tourmaline-wpa.workspace = true
-
-[dev-dependencies]
 tourmaline-stack.workspace = true
+tourmaline-wpa.workspace = true
 
 [lints]
 workspace = true

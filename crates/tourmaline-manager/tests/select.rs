@@ -19,6 +19,7 @@ fn bss(last: u8, ssid: &[u8], signal_dbm: i8, security: Security) -> Bss {
         channel: 1,
         signal_dbm,
         security,
+        rsne: None,
     }
 }
 

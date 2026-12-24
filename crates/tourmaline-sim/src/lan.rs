@@ -90,13 +90,38 @@ pub struct Counters {
 }
 
 /// Un réseau local simulé.
-#[derive(Debug)]
 pub struct Lan {
     config: LanConfig,
     counters: Counters,
     outgoing: VecDeque<Vec<u8>>,
     server: Option<TcpServer>,
+    /// Le serveur DNS répond.
+    dns: bool,
+    /// Les dernières trames du client, au plus [`CAPTURED`].
+    captured: VecDeque<Vec<u8>>,
 }
+
+/// `Debug` compte les trames, sans les montrer : celles du client portent
+/// son adresse matérielle et les noms qu'il résout.
+impl core::fmt::Debug for Lan {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lan")
+            .field("counters", &self.counters)
+            .field("dns", &self.dns)
+            .field(
+                "outgoing",
+                &format_args!("<{} trames>", self.outgoing.len()),
+            )
+            .field(
+                "captured",
+                &format_args!("<{} trames>", self.captured.len()),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+/// Trames du client gardées pour [`Lan::captured`].
+pub const CAPTURED: usize = 256;
 
 impl Lan {
     /// Un réseau réglé par `config`.
@@ -110,6 +135,8 @@ impl Lan {
             counters: Counters::default(),
             outgoing: VecDeque::new(),
             server,
+            dns: true,
+            captured: VecDeque::new(),
         }
     }
 
@@ -132,8 +159,41 @@ impl Lan {
         self.config.dhcp = serving;
     }
 
+    /// Fait taire (ou reparler) le serveur DNS.
+    pub fn set_dns(&mut self, serving: bool) {
+        self.dns = serving;
+    }
+
+    /// Les trames que le client a envoyées depuis le dernier appel (les
+    /// [`CAPTURED`] dernières).
+    pub fn captured(&mut self) -> Vec<Vec<u8>> {
+        self.captured.drain(..).collect()
+    }
+
+    /// Un datagramme UDP forgé pour le client `client` : de `src` (adresse
+    /// et port) vers le port `dst_port` de l'adresse du bail.
+    pub fn inject_udp(
+        &mut self,
+        client: [u8; 6],
+        src: (Ipv4Addr, u16),
+        dst_port: u16,
+        payload: &[u8],
+    ) {
+        self.send_udp(
+            EthernetAddress(client),
+            src.0,
+            self.config.client,
+            (src.1, dst_port),
+            payload,
+        );
+    }
+
     /// Une trame envoyée par le client.
     pub fn handle(&mut self, frame: &[u8]) {
+        if self.captured.len() >= CAPTURED {
+            self.captured.pop_front();
+        }
+        self.captured.push_back(frame.to_vec());
         let handled = self.try_handle(frame).is_some();
         if !handled {
             self.counters.ignored = self.counters.ignored.saturating_add(1);
@@ -294,6 +354,9 @@ impl Lan {
         query: &[u8],
     ) -> Option<()> {
         self.counters.dns_queries = self.counters.dns_queries.saturating_add(1);
+        if !self.dns {
+            return Some(());
+        }
         let (name, question) = parse_question(query)?;
         let found = self
             .config
@@ -403,6 +466,36 @@ fn parse_question(query: &[u8]) -> Option<(String, &[u8])> {
     Some((name, body.get(..end)?))
 }
 
+/// Une entropie d'essai : une suite déterministe (xorshift64*) tirée de
+/// `seed`, la même d'un essai à l'autre. Jamais dans Silex.
+#[derive(Debug, Clone)]
+pub struct SeededEntropy(u64);
+
+impl SeededEntropy {
+    /// La suite de graine `seed` (zéro est pris pour un).
+    #[must_use]
+    pub fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+
+    /// La même, prête pour [`tourmaline_stack::Stack::new`].
+    #[must_use]
+    pub fn boxed(seed: u64) -> Box<dyn tourmaline_stack::Entropy> {
+        Box::new(Self::new(seed))
+    }
+}
+
+impl tourmaline_stack::Entropy for SeededEntropy {
+    fn fill(&mut self, out: &mut [u8]) {
+        for byte in out {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            *byte = self.0.wrapping_mul(0x2545_f491_4f6c_dd1d).to_be_bytes()[0];
+        }
+    }
+}
+
 /// Ce qu'un serveur TCP du réseau simulé fait des octets reçus : il rend
 /// ceux à renvoyer. Une connexion à la fois.
 pub trait TcpService {
@@ -413,6 +506,36 @@ pub trait TcpService {
     /// ses octets envoyés.
     fn finished(&self) -> bool {
         false
+    }
+
+    /// Vrai pour un serveur qui ne rend jamais le FIN du client : il
+    /// l'acquitte et garde sa moitié de la connexion ouverte.
+    fn lingers(&self) -> bool {
+        false
+    }
+}
+
+/// Le service muet : il accepte la connexion et ne répond jamais rien.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Mute;
+
+impl TcpService for Mute {
+    fn exchange(&mut self, _: &[u8]) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+/// Un écho qui ne ferme jamais : le FIN du client reste sans retour.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Lingering;
+
+impl TcpService for Lingering {
+    fn exchange(&mut self, received: &[u8]) -> Vec<u8> {
+        received.to_vec()
+    }
+
+    fn lingers(&self) -> bool {
+        true
     }
 }
 
@@ -580,7 +703,8 @@ impl TcpServer {
             self.pending.drain(..sent);
         }
         let done = self.service.finished() && self.pending.is_empty();
-        if (socket.state() == tcp::State::CloseWait && !socket.can_recv())
+        let peer_closed = socket.state() == tcp::State::CloseWait && !socket.can_recv();
+        if (peer_closed && !self.service.lingers())
             || (done && socket.state() == tcp::State::Established)
         {
             socket.close();

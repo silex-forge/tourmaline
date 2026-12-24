@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+mod plain;
 mod revocation;
 mod session;
 mod stream;
@@ -53,7 +54,7 @@ pub use session::{
     INCOMING_LIMIT, PLAIN_BACKLOG, SESSION_HEAP_MAX, SESSION_HEAP_TYPICAL, TlsError, TlsSession,
     TlsState,
 };
-pub use stream::TlsStream;
+pub use stream::{HANDSHAKE_TIMEOUT_MS, TlsStream};
 
 /// Une horloge en secondes depuis le 1er janvier 1970 (UTC), `None` si
 /// l'heure n'est pas connue : alors tout certificat est refusé.
@@ -66,6 +67,33 @@ impl TimeProvider for SecondsClock {
     }
 }
 
+/// La cryptographie d'Onyx pour TLS, tirée d'une source d'entropie. **À
+/// faire une fois par processus**, puis à partager (`Clone` ne coûte
+/// qu'un compteur) : `rustls` veut l'accord de clés et l'aléa `'static`,
+/// si bien qu'`onyx-rustls` les alloue pour toute la vie du processus à
+/// chaque fournisseur fait (32 octets). Jusqu'à la 0.9.2, chaque
+/// configuration en faisait un neuf : une fuite par configuration, vue
+/// par Miri.
+#[derive(Debug, Clone)]
+pub struct Crypto(Arc<rustls::crypto::CryptoProvider>);
+
+impl Crypto {
+    /// Le fournisseur d'Onyx (TLS 1.3, X25519), son aléa tiré de
+    /// `entropy`.
+    ///
+    /// Ce que `entropy` doit être est le contrat de
+    /// [`SharedEntropy`] d'`onyx-rustls` : la sortie d'un générateur
+    /// cryptographique, imprévisible, jamais rejouée, ou un refus. Sa
+    /// documentation dit ce qui est conforme (un générateur persistant du
+    /// système, ensemencé par plusieurs sources) et ce qui n'est que toléré
+    /// faute de mieux (`RDRAND` seul) : la force de toutes les connexions
+    /// TLS est celle de cette source. Tourmaline ne peut pas le vérifier.
+    #[must_use]
+    pub fn new(entropy: &'static dyn SharedEntropy) -> Self {
+        Self(Arc::new(onyx_rustls::provider(entropy)))
+    }
+}
+
 /// Les racines publiques de `webpki-roots` (liste de Mozilla).
 #[must_use]
 pub fn public_roots() -> RootCertStore {
@@ -75,18 +103,18 @@ pub fn public_roots() -> RootCertStore {
 }
 
 /// Une configuration de client : TLS 1.3 seulement, la cryptographie
-/// d'Onyx tirée de `entropy`, l'heure de `clock`, les certificats jugés
+/// d'Onyx de `crypto`, l'heure de `clock`, les certificats jugés
 /// contre `roots`, sans certificat client.
 ///
 /// # Errors
 /// [`TlsError::Config`] si `rustls` refuse la combinaison (ne devrait
 /// pas arriver : Onyx fournit TLS 1.3).
 pub fn client_config(
-    entropy: &'static dyn SharedEntropy,
+    crypto: &Crypto,
     clock: Arc<dyn TimeProvider>,
     roots: RootCertStore,
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let provider = Arc::new(onyx_rustls::provider(entropy));
+    let provider = crypto.0.clone();
     let config = ClientConfig::builder_with_details(provider, clock)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|_| TlsError::Config)?
@@ -124,7 +152,7 @@ pub fn client_config(
 /// sont données, ou sous [`RevocationPolicy::Strict`] sans aucune liste
 /// (`rustls` ne jugerait alors rien, et tout passerait).
 pub fn client_config_with_revocation(
-    entropy: &'static dyn SharedEntropy,
+    crypto: &Crypto,
     clock: Arc<dyn TimeProvider>,
     roots: RootCertStore,
     revocation: RevocationLists,
@@ -135,12 +163,12 @@ pub fn client_config_with_revocation(
     let policy = revocation.policy();
     if revocation.is_empty() {
         return match policy {
-            RevocationPolicy::Lenient => client_config(entropy, clock, roots),
+            RevocationPolicy::Lenient => client_config(crypto, clock, roots),
             RevocationPolicy::Strict => Err(TlsError::Config),
         };
     }
     let (lists, issued) = revocation.into_parts();
-    let provider = Arc::new(onyx_rustls::provider(entropy));
+    let provider = crypto.0.clone();
     let builder = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
         .with_crls(lists)
         // Une liste donnée et périmée : sa mise à jour a cassé.

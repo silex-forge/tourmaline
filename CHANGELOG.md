@@ -1,5 +1,182 @@
 # Journal des versions de Tourmaline
 
+## 0.10.0 — 2026-12-24 · « Rien ne tient sans fin, rien ne se devine »
+
+Suites de l'audit indépendant de la 0.9.1 : ses sept constats (T1 à T7),
+chacun vérifié dans le code, vu rouge par un essai, puis corrigé. Aucun
+n'était faux. Détail et limites dans
+`docs/audit/2026-12-24-audit-independant.md`. **Sujet sensible : à relire.**
+**Ruptures d'API** (d'où 0.10.0), listées en fin d'entrée.
+
+- **T1 — une connexion refusée rend sa place.** Quatre connexions TLS
+  refusées suffisaient à rendre tout TCP `Busy` pour toujours : `TlsStream`
+  gardait ses octets non envoyés et ne fermait jamais. La pile rend
+  d'elle-même la place d'une connexion finie sans rien à lire ; `TlsStream`
+  lâche ce qui ne partira plus.
+- **T2 — des délais partout, et l'abandon.** `TCP_TIMEOUT_MS` (30 s sans
+  un paquet du pair : connexion perdue), `TCP_KEEP_ALIVE_MS` (sondes toutes
+  les 10 s), `TCP_CLOSE_GRACE_MS` (5 s pour finir une fermeture, puis RST),
+  `Stack::tcp_abort`, `Stack::tcp_in_use`, `Stack::now` ;
+  `HANDSHAKE_TIMEOUT_MS` (30 s de `connect` à la session ouverte, sinon
+  `TlsError::TimedOut`), `TlsStream::abort`, `TlsStream::is_released`. Un
+  SYN sans réponse, un serveur muet, un FIN jamais rendu ne tiennent plus
+  rien.
+- **T3 — un refus non authentifié n'efface plus la phrase Wi-Fi.** Quatre
+  messages 1 EAPOL sans MIC, qu'un jumeau du point d'accès peut émettre,
+  faisaient effacer la phrase enregistrée. Elle est désormais redemandée,
+  jamais détruite : remplacée seulement par une phrase qui authentifie, ou
+  oubliée par `Manager::forget`.
+- **T4 — plus rien ne sort du générateur de `smoltcp`** (une congruence
+  linéaire, retrouvable depuis deux numéros de séquence), sauf les
+  identifiants DHCP. Trait `Entropy` donné à `Stack::new` : identifiant et
+  port source des questions DNS, port local et numéro de séquence initial
+  des connexions TCP en sortent. **Résolveur DNS propre**
+  (`tourmaline-stack/src/dns.rs`, celui de `smoltcp` n'est plus compilé) :
+  une réponse n'est lue que d'un serveur du bail par le port 53 (le port
+  source 5353 ne contourne plus rien), et prise seulement si elle porte
+  l'identifiant et la question — code « ce nom n'existe pas » compris.
+  Lecture bornée (noms, renvois de compression vers l'arrière, nombre
+  d'enregistrements, d'alias, d'adresses), prouvée par 300 000 réponses
+  abîmées ou aléatoires à graine fixe : aucune panique, aucune boucle.
+  `DNS_WAITS_MS` : trois envois par serveur (1 s, 2 s, 4 s), puis le
+  suivant.
+- **T5 — message 4 perdu, la connexion tient.** Les trames EAPOL sont
+  remises au supplicant aussi une fois l'authentification quittée : un
+  message 3 répété reçoit son message 4 (sans repose des clés).
+- **T6 — élément RSN de la balise.** `Bss::rsne` : s'il est rapporté par
+  le pilote, celui du message 3 doit lui être identique octet pour octet.
+- **T7 — jamais de clé nulle.** `Pmk::from_passphrase` rend
+  `Result<Pmk, PmkError>`.
+- **Rien d'identifiant au journal** (constat du matériel réel, le 24 : le
+  journal du système portait `Ssid("…")`, l'adresse de la borne en entier
+  et `PassphraseRequired(PassphraseRequest { ssid: Ssid("…"), … })`).
+  `Debug` de `Ssid` ne dit plus que sa longueur (`Ssid(<6 octets>)`), celui
+  de `MacAddress` que la moitié « fabricant » (`02:aa:10:**:**:**`), celui
+  de `SecretId` que sa longueur (son nom porte le SSID en hexadécimal) ;
+  tout ce qui les contient (`Bss`, `Event`, `PassphraseRequest`, `Status`,
+  `Profile`, magasin) suit. `Display` reste entier, pour l'interface.
+  Essais `debug_output_shows_neither_a_network_name_nor_a_whole_address`
+  et `nothing_sent_to_a_log_shows_a_network_name_or_its_secret`, vus
+  rouges.
+- **Message 3 reçu trois fois** (vu sur le matériel réel) : vérifié, sans
+  correction à faire — essai
+  `three_message_3_in_a_row_install_the_keys_once_and_rewind_nothing` vert
+  d'emblée : un message 4 par message 3, clés posées une seule fois, le
+  compteur de rejeu ne recule pas, les anciens messages 3 rejoués ne
+  reçoivent rien.
+- **Fuite corrigée** (trouvée par Miri sur la 0.9.2) : chaque configuration
+  TLS bâtie perdait 32 octets pour toujours (fournisseur d'Onyx refait à
+  chaque appel, depuis la 0.7.0). Nouveau type `Crypto`, fait une fois.
+- **Onyx 0.18.0** (étiquette `v0.18.0`, `d86354a`) au lieu de la 0.16.1
+  (`d9b3149`) : l'épingle n'avait pas été avancée ; elle se fait
+  désormais par étiquette. La 0.17.0 n'ajoutait que des formes détachées
+  de l'AEAD ; la 0.18.0 rompt l'interface de sa famille `tls`
+  (`HmacKey::sign` et `Prk::hmac` rendent un `MacTag`, une clé ECDSA
+  compressée donne `InvalidKey`) : Tourmaline n'appelle ni l'une ni
+  l'autre (seulement `legacy`, `SecretBytes` et `onyx_rustls::provider`),
+  aucun code n'a changé pour elle. `Crypto::new` renvoie désormais au
+  contrat de `SharedEntropy` d'`onyx-rustls` (ce qui est conforme, ce qui
+  n'est que toléré), et `provider()` reste appelé une fois par processus.
+- **Suites de la relecture indépendante de cette version** (le commit relu
+  était `1bcb386`), chaque essai vu rouge avant son correctif :
+  - *L'essai de T4 ne gardait rien* : il rejouait le générateur de
+    `smoltcp` depuis `0x5eed`, alors que la pile sème son interface des
+    huit premiers octets de son entropie ; le numéro de séquence remis sur
+    le générateur de l'interface laissait tout vert. Refait : la graine
+    est celle de l'interface, un témoin l'atteste (l'identifiant DHCP du
+    client sort de la suite rejouée), et l'essai rougit pour chacune des
+    trois mutations (numéro de séquence, identifiant DNS, port DNS).
+  - *Une question DNS que personne ne relit tenait sa place sans fin*
+    (huit suffisaient à fermer le résolveur) : `Stack::forget_query`
+    l'annule, et une issue non lue est oubliée après `DNS_UNREAD_MS`
+    (30 s).
+  - *`connect` remplaçait un profil WPA2 par un profil ouvert* quand un
+    jumeau ouvert était le plus fort de ce nom : trafic en clair et
+    connexion automatique à tout réseau ouvert homonyme, sans un mot. Un
+    réseau connu ne se rejoint plus qu'avec la sécurité enregistrée (de
+    préférence) ou une plus forte ; sinon `ConnectError::Downgrade`, rien
+    n'est changé. Pour accepter moins sûr : `Manager::forget` d'abord.
+    Rejoint par une sécurité plus forte, le profil ne monte qu'une fois
+    la phrase prouvée : un jumeau mieux protégé, seul en vue, faisait
+    monter le profil d'un réseau ouvert avant toute authentification, et
+    le vrai réseau répondait ensuite `Downgrade` (seconde relecture, N2).
+  - *Le compteur de réception de la clé de groupe était ignoré* : le RSC
+    du message 3 (authentifié par le MIC) est lu (`KeyFrame::rsc`) et
+    remis au pilote par `Wifi::install_keys(…, group_rsc)`, qui doit en
+    faire le point de départ de son contrôle de rejeu. Seuls les six
+    octets que CCMP définit sont lus : des octets hauts non nuls auraient
+    donné un compteur au-delà de 2^48, et un pilote conforme aurait jeté
+    toute trame de diffusion (seconde relecture, N1). Tourmaline ne
+    déchiffre pas les trames : **la protection n'existe que si le pilote
+    s'en sert, et aucun ne le fait encore** (demande écrite à Quartz).
+  - *T6, décision* : sans élément RSN de la balise, l'association n'est
+    pas refusée (cela couperait le seul Wi-Fi qui marche, sans gain : une
+    seule suite est offerte), mais elle est **dite** :
+    `Status::announcement` vaut `Unverifiable` (« sécurité annoncée non
+    vérifiable »), `Verified` sinon. L'élément devient obligatoire dès
+    qu'une suite se négocie : `Security::requires_rsne` (WPA3-Personnel,
+    802.1X) et `Bss::is_joinable`, par où passent `connect` et le choix
+    automatique. Aucune de ces sécurités n'est encore prise en charge : la
+    règle est écrite et essayée, pas exercée de bout en bout.
+  - *`Debug`* : `KeyData` montrait la clé de groupe, `KeyFrame` les nonces
+    et le MIC (de quoi chercher la phrase hors ligne depuis un journal),
+    `Resolution::Found` les adresses ; le simulateur, la phrase et les
+    clés de ses points d'accès ; `Lan`, les trames du client ;
+    `TlsStream`, les octets en attente d'envoi (le premier message porte
+    le nom du serveur). Tous masqués (longueurs, nombres). L'essai
+    `no_debug_output_shows_a_name_an_address_a_secret_or_a_key` passe en
+    revue 25 types sous `{:?}` et `{:#?}`, dont un événement de chaque
+    sorte (un `match` sans joker oblige à suivre `Event`) ;
+    `every_type_with_a_debug_output_is_tried_or_excused` lit les sources
+    des six crates et rougit si un type public à `Debug` n'est ni essayé
+    ni excusé, raison à l'appui ; `TlsStream` est essayé dans
+    `tourmaline-tls`. **Les adresses IPv4 du bail restent lisibles**
+    (`Ipv4Config`) : c'est un choix, elles ne disent ni qui est la
+    machine ni où elle va (seconde relecture, N4).
+  - Une pose de clés refusée par la carte finit la poignée de main (un
+    second message 3 ne tente plus une seconde pose) ; `Ptk` garde ses
+    trois clés dans trois tableaux (plus de clé nulle de repli, même
+    inatteignable) ; une connexion TCP fermée par le pair et lue jusqu'au
+    bout rend sa place sans attendre `tcp_close` (elle la tenait tant que
+    le pair répondait aux sondes) ; le texte clair en attente d'une
+    session TLS (écrit pas encore chiffré, déchiffré pas encore lu) est
+    effacé dès qu'il a servi et à la libération (`Vec::drain` en laissait
+    une copie au-delà de la longueur) — vérifié sur le tampon vivant,
+    pas sur les blocs déjà rendus au tas ni dans `rustls`.
+  - Documentation : une réponse DNS est prise de **tout** serveur du bail,
+    pas seulement du dernier interrogé (écrit tel quel) ; au-delà
+    d'`INCOMING_LIMIT` la session échoue **sans alerte TLS** ; le pic
+    garanti pour une liste de 128 Kio est 2 115 584 octets, soit
+    2,02 Mio (l'entrée 0.9.2 et le README disaient « 2,1 Mio » : c'était
+    2,1 Mo).
+- Simulateur : services TCP `Mute` et `Lingering`, `Lan::set_dns`,
+  `Lan::captured`, `Lan::inject_udp`, `SeededEntropy`,
+  `ApOptions::lose_msg4`, `ApHandshake::resend`, `WifiHandle::installs`.
+- `docs/dependances.md` disait le générateur de `smoltcp` « PCG32 » : c'est
+  une congruence linéaire. Corrigé, avec les limites à jour.
+
+Ruptures : **la demi-fermeture TCP n'existe plus** — quand le pair a fermé
+son sens et que tout est lu, la pile ferme le nôtre : `tcp_send`, qui
+marchait encore dans cet état, rend `Closed`, et ce qui attendait de
+partir a `TCP_CLOSE_GRACE_MS` (5 s) avant le RST. Qui doit encore écrire
+après la fin du pair écrit avant de lire jusqu'au bout. Sans effet pour
+TLS ; c'est le prix de la place rendue sans `tcp_close` ;
+`Stack::new(mac, Box<dyn Entropy>)` (plus de graine `u64`) ;
+`client_config(&Crypto, …)` et `client_config_with_revocation(&Crypto, …)`
+(plus d'entropie directe) ; `Bss` gagne le champ `rsne` ;
+`Pmk::from_passphrase` rend un `Result` ; `TlsError` gagne `TimedOut` ;
+`ApOptions` gagne `lose_msg4` ; `tourmaline-sim` dépend de
+`tourmaline-stack` ; la sortie `Debug` de `Ssid`, `MacAddress`,
+`SecretId`, `KeyData`, `KeyFrame` et `Resolution` change (qui l'analysait
+doit passer par `Display`, `as_bytes`, `as_str` ou les champs) ;
+**`Stack` n'est plus `Send`** (il tient un `Box<dyn Entropy>` ; il l'était
+en 0.9.2) ; `Manager::connect` rend `Result<(), ConnectError>` (plus un
+booléen) ; `Wifi::install_keys` prend un quatrième argument, `group_rsc` ;
+`KeyFrame` gagne le champ `rsc` ; `Status` gagne le champ `announcement` ;
+`KeyData`, `KeyFrame`, `TlsStream` et `Lan` ne dérivent plus `Debug` (ils
+l'implémentent) ; `Manager::connect` n'écrit plus le profil d'un réseau
+déjà connu.
+
 ## 0.9.2 — 2026-12-24 · « La règle, en constantes »
 
 L'assemblage borne ses listes de révocation d'après une règle de mémoire

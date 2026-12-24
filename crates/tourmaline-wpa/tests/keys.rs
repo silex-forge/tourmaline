@@ -24,7 +24,10 @@ fn hex(text: &str) -> Vec<u8> {
 fn pmk(passphrase: &str, ssid: &str) -> Vec<u8> {
     let passphrase = Passphrase::new(passphrase.as_bytes()).unwrap();
     let ssid = Ssid::new(ssid.as_bytes()).unwrap();
-    Pmk::from_passphrase(&passphrase, &ssid).expose().to_vec()
+    Pmk::from_passphrase(&passphrase, &ssid)
+        .unwrap()
+        .expose()
+        .to_vec()
 }
 
 #[test]

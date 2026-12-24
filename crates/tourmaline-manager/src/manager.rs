@@ -144,6 +144,36 @@ pub enum Event {
     },
 }
 
+/// Pourquoi [`Manager::connect`] refuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectError {
+    /// Aucun point d'accès de ce nom au dernier balayage.
+    NotSeen,
+    /// Des points d'accès de ce nom sont en vue, mais aucun dont la
+    /// sécurité soit prise en charge.
+    Unsupported,
+    /// Le réseau est connu avec une sécurité que les points d'accès en vue
+    /// n'offrent plus (un réseau enregistré avec une phrase qui se montre
+    /// ouvert, par exemple) : s'y connecter serait un déclassement. Pour
+    /// l'accepter, oublier d'abord le réseau ([`Manager::forget`]).
+    Downgrade,
+}
+
+/// Ce que vaut la sécurité annoncée en clair par le point d'accès joint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Announcement {
+    /// Rien à vérifier : pas de réseau protégé joint.
+    None,
+    /// L'élément RSN de la balise était connu, et le message 3 authentifié
+    /// portait le même, octet pour octet.
+    Verified,
+    /// Le pilote n'a pas rapporté l'élément RSN de la balise
+    /// ([`Bss::rsne`] vide) : la poignée de main a exigé CCMP et la clé
+    /// partagée, mais ce qui était annoncé en clair n'a pas pu être
+    /// comparé. « Sécurité annoncée non vérifiable ».
+    Unverifiable,
+}
+
 /// État résumé, pour l'interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -153,6 +183,8 @@ pub struct Status {
     pub ssid: Option<Ssid>,
     /// Configuration IPv4, une fois connecté.
     pub address: Option<Ipv4Config>,
+    /// Ce que vaut la sécurité annoncée par le point d'accès joint.
+    pub announcement: Announcement,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,10 +295,24 @@ impl<L: Link, A: Authenticator, I: IpLayer, S: SecretStore> Manager<L, A, I, S> 
 
     /// État résumé.
     pub fn status(&self) -> Status {
+        // Passée l'authentification seulement : avant, rien n'est prouvé.
+        let announcement = match (self.machine.phase(), self.target.as_ref()) {
+            (Phase::Addressing | Phase::Connected, Some(bss))
+                if bss.security.needs_passphrase() =>
+            {
+                if bss.rsne.is_some() {
+                    Announcement::Verified
+                } else {
+                    Announcement::Unverifiable
+                }
+            }
+            _ => Announcement::None,
+        };
         Status {
             phase: self.machine.phase(),
             ssid: self.target.as_ref().map(|bss| bss.ssid),
             address: self.address.clone(),
+            announcement,
         }
     }
 
@@ -287,30 +333,59 @@ impl<L: Link, A: Authenticator, I: IpLayer, S: SecretStore> Manager<L, A, I, S> 
     /// Se connecte au réseau `ssid` du dernier balayage (le point d'accès le
     /// plus fort de ce nom) ; un réseau inconnu reçoit un profil.
     ///
-    /// Rend `false` si aucun point d'accès de ce nom n'a été vu, ou si sa
-    /// sécurité n'est pas prise en charge.
-    pub fn connect(&mut self, ssid: &Ssid, now: Instant) -> bool {
-        let Some(bss) = self
+    /// Un réseau déjà connu ne se rejoint qu'avec la sécurité enregistrée
+    /// (de préférence) ou une plus forte : jamais par un point d'accès qui
+    /// en annonce une plus faible, fût-il le plus fort de ce nom (un
+    /// jumeau ouvert d'un réseau protégé). Pour changer vers moins sûr,
+    /// l'utilisateur oublie d'abord le réseau ([`Manager::forget`]). Rejoint
+    /// par une sécurité plus forte, le profil ne monte qu'une fois la
+    /// phrase prouvée : un jumeau mieux protégé ne change rien non plus à
+    /// ce qui est enregistré.
+    ///
+    /// # Errors
+    /// [`ConnectError`] si aucun point d'accès de ce nom n'est joignable ;
+    /// rien n'est alors changé, ni profil ni connexion en cours.
+    pub fn connect(&mut self, ssid: &Ssid, now: Instant) -> Result<(), ConnectError> {
+        let known = self.profiles.find(ssid).cloned();
+        let mut seen = self
             .networks
             .iter()
-            .find(|bss| bss.ssid == *ssid && bss.security.is_supported())
-            .cloned()
-        else {
-            return false;
+            .filter(|bss| bss.ssid == *ssid)
+            .peekable();
+        if seen.peek().is_none() {
+            return Err(ConnectError::NotSeen);
+        }
+        let joinable: Vec<&Bss> = seen.filter(|bss| bss.is_joinable()).collect();
+        if joinable.is_empty() {
+            return Err(ConnectError::Unsupported);
+        }
+        let chosen = match known.as_ref() {
+            None => joinable.first(),
+            Some(profile) => joinable
+                .iter()
+                .find(|bss| bss.security == profile.security)
+                .or_else(|| {
+                    joinable
+                        .iter()
+                        .find(|bss| bss.security.is_no_weaker_than(profile.security))
+                }),
         };
-        if self
-            .profiles
-            .find(ssid)
-            .is_none_or(|p| p.security != bss.security)
-        {
-            self.profiles.add(Profile::wifi(*ssid, bss.security));
+        let Some(bss) = chosen.map(|bss| (*bss).clone()) else {
+            return Err(ConnectError::Downgrade);
+        };
+        if known.is_none() {
+            self.profiles.add(Profile {
+                ssid: *ssid,
+                security: bss.security,
+                autoconnect: true,
+            });
         }
         self.paused = false;
         self.avoid.clear();
         self.push_input(Input::Disconnect);
         self.run(now);
         self.start(bss, now);
-        true
+        Ok(())
     }
 
     /// Se déconnecte, et ne se reconnecte plus seul jusqu'au prochain
@@ -400,9 +475,15 @@ impl<L: Link, A: Authenticator, I: IpLayer, S: SecretStore> Manager<L, A, I, S> 
                     let status = self.auth.step(now, Some(frame), &mut self.link);
                     self.authentication(status);
                 }
-                Phase::Addressing | Phase::Connected if ethertype != Some(ETHERTYPE_EAPOL) => {
-                    self.ip.deliver(frame);
+                Phase::Addressing | Phase::Connected if ethertype == Some(ETHERTYPE_EAPOL) => {
+                    // Notre message 4 a pu se perdre : le point d'accès
+                    // répète le message 3 et attend. L'authentificateur le
+                    // reçoit donc encore (il répète le message 4, sans
+                    // reposer les clés). Son verdict n'est plus écouté :
+                    // une trame EAPOL ne défait pas une connexion faite.
+                    let _ = self.auth.step(now, Some(frame), &mut self.link);
                 }
+                Phase::Addressing | Phase::Connected => self.ip.deliver(frame),
                 _ => {}
             }
         }
@@ -461,11 +542,31 @@ impl<L: Link, A: Authenticator, I: IpLayer, S: SecretStore> Manager<L, A, I, S> 
         match status {
             AuthStatus::Pending => {}
             AuthStatus::Authenticated => {
+                self.raise_profile();
                 self.remember_given();
                 self.push_input(Input::Authenticated);
             }
             AuthStatus::Rejected => self.push_input(Input::AuthenticationRejected),
             AuthStatus::Failed => self.push_input(Input::AuthenticationFailed),
+        }
+    }
+
+    /// Le réseau choisi par l'utilisateur s'est montré mieux protégé que
+    /// son profil, et la phrase est prouvée : le profil monte. Jamais
+    /// avant — un jumeau mieux protégé, que l'on ne peut pas authentifier,
+    /// ne change rien à ce qui est enregistré.
+    fn raise_profile(&mut self) {
+        let Some(bss) = self.target.as_ref() else {
+            return;
+        };
+        if let Some(profile) = self.profiles.find(&bss.ssid).cloned()
+            && profile.security != bss.security
+            && bss.security.is_no_weaker_than(profile.security)
+        {
+            self.profiles.add(Profile {
+                security: bss.security,
+                ..profile
+            });
         }
     }
 
@@ -581,9 +682,13 @@ impl<L: Link, A: Authenticator, I: IpLayer, S: SecretStore> Manager<L, A, I, S> 
             Action::AskPassphrase(reason) => {
                 if let Some(bss) = self.target.as_ref() {
                     let ssid = bss.ssid;
-                    if reason == PromptReason::Rejected {
-                        self.secrets.forget(&SecretId::wifi(&ssid));
-                    }
+                    // Une phrase « refusée » ne fait jamais effacer la
+                    // phrase enregistrée : le refus se déduit de messages 1
+                    // répétés, sans MIC, que tout émetteur à portée peut
+                    // forger (un jumeau du point d'accès). Elle n'est
+                    // remplacée que par une phrase qui authentifie
+                    // (`remember_given`), ou oubliée à la demande
+                    // (`Manager::forget`).
                     self.given = None;
                     self.push_event(Event::PassphraseRequired(PassphraseRequest {
                         ssid,

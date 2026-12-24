@@ -8,8 +8,10 @@
 //!          | réservé (8) | MIC (16) | longueur des données (2) | données
 //! ```
 //!
-//! L'IV, le RSC et la partie réservée sont écrits à zéro et ignorés à la
-//! lecture (descripteur de version 2, CCMP).
+//! L'IV et la partie réservée sont écrits à zéro et ignorés à la lecture
+//! (descripteur de version 2, CCMP). Le RSC est lu : dans le message 3,
+//! c'est le compteur de réception de la clé de groupe, que le pilote doit
+//! connaître pour refuser les trames de diffusion rejouées.
 
 use alloc::vec::Vec;
 use core::ops::{BitOr, BitOrAssign};
@@ -99,7 +101,7 @@ pub enum FrameError {
 }
 
 /// Une trame EAPOL-Key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyFrame {
     /// Informations de clé.
     pub info: KeyInfo,
@@ -109,10 +111,31 @@ pub struct KeyFrame {
     pub replay: u64,
     /// ANonce ou SNonce.
     pub nonce: [u8; 32],
+    /// Compteur de réception (RSC) : dans le message 3, le dernier numéro
+    /// de paquet émis sous la clé de groupe, en petit-boutiste (six octets
+    /// pour CCMP) ; zéro ailleurs.
+    pub rsc: [u8; 8],
     /// MIC (zéro s'il n'y en a pas).
     pub mic: [u8; 16],
     /// Données de clé.
     pub data: Vec<u8>,
+}
+
+impl core::fmt::Debug for KeyFrame {
+    /// Ni nonce, ni MIC, ni données de clé : avec le nom du réseau et les
+    /// adresses, les messages 1 et 2 d'un journal suffisent à chercher la
+    /// phrase secrète hors ligne. Les longueurs seulement.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeyFrame")
+            .field("info", &self.info)
+            .field("key_len", &self.key_len)
+            .field("replay", &self.replay)
+            .field("nonce", &format_args!("<{} octets>", self.nonce.len()))
+            .field("rsc", &format_args!("<{} octets>", self.rsc.len()))
+            .field("mic", &format_args!("<{} octets>", self.mic.len()))
+            .field("data", &format_args!("<{} octets>", self.data.len()))
+            .finish()
+    }
 }
 
 fn be16(bytes: &[u8], at: usize) -> Result<u16, FrameError> {
@@ -162,6 +185,7 @@ impl KeyFrame {
             key_len: be16(body, 3)?,
             replay: u64::from_be_bytes(array(body, 5)?),
             nonce: array(body, 13)?,
+            rsc: array(body, 61)?,
             mic: array(body, 77)?,
             data: data.to_vec(),
         })
@@ -180,7 +204,9 @@ impl KeyFrame {
         bytes.extend_from_slice(&self.key_len.to_be_bytes());
         bytes.extend_from_slice(&self.replay.to_be_bytes());
         bytes.extend_from_slice(&self.nonce);
-        bytes.extend_from_slice(&[0; 16 + 8 + 8]);
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&self.rsc);
+        bytes.extend_from_slice(&[0; 8]);
         bytes.extend_from_slice(&self.mic);
         bytes.extend_from_slice(&data_len.to_be_bytes());
         bytes.extend_from_slice(self.data.get(..usize::from(data_len)).unwrap_or(&[]));
