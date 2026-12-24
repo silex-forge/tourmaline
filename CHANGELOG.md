@@ -1,5 +1,118 @@
 # Journal des versions de Tourmaline
 
+## 0.13.0 — 2026-12-24 · « Une trame, une écriture »
+
+Nouvelle crate **`tourmaline-sockets`** : le protocole des prises réseau
+par capacité, jalon H2 de la conception du pare-feu. `no_std` + `alloc`,
+sans entrée-sortie ; dépend de `tourmaline-policy` (moteur, codes de
+refus, protocole). **Sujet sensible** (données hostiles dans les deux
+sens) : à relire.
+
+**`tourmaline-sockets` et `tourmaline-policy` ne sont encore branchées à
+aucun service.** Rien de cette version n'a tourné sous Silex, ni sous
+QEMU ni sur matériel ; tout est essayé sur l'hôte.
+
+- **Trames** (`wire`) de 256 octets au plus, à la manière de
+  `gres_pty::wire` : en-tête de 8 octets (code, version 1, deux octets
+  nuls, argument `u32`), puis le corps. Demandes : `Resolve`, `Open`,
+  `Connect`, `Listen` (attente de 1 à 8), `Accept`, `SendTo` (1 472
+  octets au plus, `DATAGRAM_MAX`), `Shutdown`, `Close`, `Info`, `Status`.
+  Réponses : `Done`, `Resolved` (1 à 8 adresses, durée de vie), `Opened`,
+  `Accepted`, `WouldBlock`, `Info`, `State(Status)`, `Refused(Code)`,
+  `Failed(Failure)`. Étiquette du protocole : « NET1 ».
+- **Lecture hostile dans les deux sens**, sans panique ni lecture hors de
+  la trame : tout écart est une `WireError`. `encode` n'écrit rien que
+  `decode` refuserait. Une trame acceptée se réécrit à l'identique.
+- **`Client`** : une demande à la fois ; une réponse qui ne répond pas à
+  la demande en cours est refusée (`Unrelated`), et l'échange est clos
+  dans tous les cas.
+- **`Table`** (côté service) : prises par propriétaire, protocole, état
+  (`Fresh`, `Connecting`, `Connected`, `Listening`, `Failed(raison)`,
+  `Closed`) ; numéros à génération (un numéro périmé ou d'un autre client
+  ne désigne rien, même réponse `BadSocket`) ; `admit` juge l'état que
+  suppose une demande ; `set` ne permet que les passages qui existent ;
+  `accept` fait naître une prise connectée ; `status` rend l'état relu ;
+  `close_all` rend les prises d'un client mort ou coupé.
+- **L'état d'une connexion se relit** : `Status(prise)` rend
+  `State { Connecting | Connected | Failed(raison) | Closed }`, raisons
+  limitées à refusée, délai passé, injoignable. Le service n'envoie
+  qu'une notification, « quelque chose a changé ».
+- **L'ordre décodage → table → politique → pile, par les types** :
+  `Table::admit` rend un `Admitted`, `Admitted::judge(&mut moteur, …)`
+  appelle le geste du moteur qui correspond à la demande et rend un
+  `Judged`. Aucun des deux ne se construit autrement.
+- **`check_manifest`** refuse ce qu'un manifeste demande et que le fil ne
+  sait pas faire : `listen udp`, un nom de plus de 248 octets.
+- **Essais** : 16 — octets figés de chaque trame, refus par table (cadre,
+  valeurs hors bornes), matrice complète réponse × demande, client, table
+  (matrice état × demande, matrice des 64 passages), une demande menée du
+  fil à la politique, manifeste ; propriétés à graine fixe : 100 000
+  allers-retours, 300 000 trames abîmées ou aléatoires lues dans les deux
+  sens sans panique et réécrites à l'identique quand elles sont
+  acceptées. **Mutants** (campagne d'avant la relecture, non rejouée) :
+  130, 15 non compilables, aucun survivant (deux équivalents ôtés). Miri.
+- **Suites de la relecture indépendante** (tout traité, dans cette
+  version même) :
+  - *S1* — le client ne pouvait pas savoir si `Connect` avait réussi :
+    `Status` / `State`, `SocketState::Failed` et `Closed`. La question
+    ouverte de la conception (par quoi distinguer « prête » d'« échouée »)
+    est tranchée ainsi : une notification, un état relu.
+  - *S2* — `listen udp` accordé par la politique, impossible sur le fil :
+    refusé à la lecture du manifeste par `check_manifest`. Le moteur de
+    `tourmaline-policy` reste général (il sait juger un datagramme qui
+    arrive) ; c'est ce protocole qui dit ce qu'il ne porte pas.
+  - *S3* — l'ordre des étapes n'était qu'une note : jetons `Admitted` et
+    `Judged`, essai qui mène des demandes du fil au moteur.
+  - *S4* — ce qui reste au service (`Engine::open` avant `Table::accept`,
+    `release` après une table pleine, `release` seulement si
+    `Table::close` a rendu vrai) est écrit à `Admitted::judge` et au
+    README.
+  - *S5* — le propriétaire est l'étiquette de l'application : dit.
+  - *S6* — `SendTo.length` jusqu'à 65 535 : `DATAGRAM_MAX`, refusé à la
+    lecture comme à l'écriture.
+  - *S7* — `Table::set` acceptait tout passage : sept passages, tous pour
+    TCP ; il rend `Result`.
+  - *S8* — une réponse tardive après `abandon` : `Client` suppose que le
+    noyau lie réponse et demande ; écrit, **à confirmer** par
+    l'assembleur (rien ici ne peut le prouver).
+  - *S9* — un nom de 249 à 253 octets accepté au manifeste mais
+    impossible à demander : `check_manifest`.
+  - Chaque correctif a été ôté à la main pour voir un essai rougir (17
+    mutations, toutes vues rouges) ; code et essais ont été écrits
+    ensemble.
+  - *Seconde relecture* (tout traité ici) :
+    - *N4 (S4)* — rien ne disait qu'une prise à l'écoute se ferme par
+      `Engine::unlisten` puis `Engine::release` : sans `unlisten`,
+      `release` fait cesser l'écoute la plus récente (22 puis 80, fermer
+      22 tuait 80). Écrit à `Admitted::judge` et au README, avec le cas
+      de l'écoute accordée que la pile refuse ; essai qui tient l'ordre
+      et montre le danger. **Le devoir reste au service** : ni le moteur
+      ni la table ne lient une écoute à sa prise.
+    - *N5* — `Judged` se prend par valeur (l'exemple montrait
+      `&accordee`) ; « la pile n'accepte qu'un `Judged` » était faux : la
+      pile ne connaît pas le jeton, c'est la discipline du service.
+      `Admitted` et `Judged` sont `#[must_use]`.
+    - *N6* — dit : un jeton gardé survit à une coupure ; il se consomme
+      aussitôt.
+    - Mutation survivante tuée : `judge` donnait l'heure 0 au moteur
+      (noms sans fin, taux figés, journal daté de 0) sans qu'un essai
+      rougisse. `the_policy_judges_at_the_instant_it_is_given` date
+      chaque geste ; les cinq mutations (résoudre, ouvrir, connecter,
+      écouter, envoyer) vues rouges.
+- **Ruptures depuis la version relue** (jamais publiée) : `Table::admit`
+  rend `Admitted` ; `Table::set` rend `Result<(), Failure>` ;
+  `SocketState` a deux états de plus et n'est plus comparable à un
+  tableau fixe de quatre ; codes `10` (`Status`) et `0x88` (`State`).
+- **Écarts à la conception** (§ 2.5), à confirmer : une réponse
+  `Failed(Failure)` s'ajoute à `Refused(code)` pour ce qui n'est pas la
+  politique (prise inconnue, mauvais état, port pris, nom inexistant, pas
+  de lien, demande illisible) ; un nom à résoudre fait 248 octets au plus
+  (ce qui tient dans une trame), non 253 ; la notification n'est pas une
+  trame et n'est pas ici ; pas de réception UDP ; le « serveur sans E/S »
+  est la table des prises et ses jetons, pas un automate qui piloterait la
+  pile ; la preuve par « fuzzing » est faite de propriétés à graine fixe,
+  sans `cargo fuzz`.
+
 ## 0.12.0 — 2026-12-24 · « Rien d'accordé hors d'une entrée »
 
 Nouvelle crate **`tourmaline-policy`** : le moteur de politique réseau par

@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.12.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.13.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -23,10 +23,11 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 (TLS n'est pas encore branché dans l'assemblage).
 
 **Ce qui n'a pas encore tourné sous Silex** : l'assemblage publié emploie
-Tourmaline 0.9.1. Rien des versions 0.10.0 à 0.12.0 n'a tourné sous Silex,
+Tourmaline 0.9.1. Rien des versions 0.10.0 à 0.13.0 n'a tourné sous Silex,
 ni sous QEMU ni sur matériel : tout y est essayé sur l'hôte, dans le
-réseau simulé. `tourmaline-policy` n'est encore branchée à aucun service :
-aucun geste d'aucune application n'est jugé par elle aujourd'hui.
+réseau simulé. `tourmaline-policy` et `tourmaline-sockets` ne sont encore
+branchées à aucun service : aucun geste d'aucune application n'est jugé
+par la première, aucune trame n'est portée par la seconde aujourd'hui.
 
 ## Ce que fait Tourmaline
 
@@ -148,6 +149,7 @@ aucun geste d'aucune application n'est jugé par elle aujourd'hui.
 | `tourmaline-tls` | client TLS 1.3 : `rustls` sans entrée-sortie sur le fournisseur d'Onyx, porté par le TCP de `tourmaline-stack` ; racines publiques ; révocation par des CRL fournies (`RevocationLists`) |
 | `tourmaline-http` | client HTTP/1.1 sans entrée-sortie : en-tête d'une demande, réponse hostile lue de façon incrémentale et bornée (longueur, morceaux, jusqu'à la fermeture), corps rendu en flux |
 | `tourmaline-policy` | politique réseau par application (le moteur du pare-feu) : entrées du manifeste, inclusion exacte, décision pure à refus par défaut, quotas, taux, journal borné à codes stables |
+| `tourmaline-sockets` | protocole des prises réseau par capacité, sans entrée-sortie : trames de 256 octets au plus, hostiles dans les deux sens ; client à une demande à la fois ; table des prises du service ; ordre décodage → table → politique → pile tenu par des jetons ; contrôle du manifeste |
 | `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur TCP de la passerelle — écho ou service branché, HTTPS dans les essais de TLS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
@@ -411,9 +413,98 @@ comparé à la définition écrite à part, 120 000 gestes), l'inclusion est
 exacte (40 000 paires jugées aux bords), un réglage n'accorde jamais plus,
 une entrée large le reste dans toute liste.
 
-Non couvert : IPv6 ; les prises elles-mêmes (`tourmaline-sockets`, à
-venir) ; le filtre de ce qui entre avant la pile (à venir) — ce moteur
-dit seulement si une arrivée est permise.
+Non couvert : IPv6 ; les prises elles-mêmes (`tourmaline-sockets`) ; le
+filtre de ce qui entre avant la pile (à venir) — ce moteur dit seulement
+si une arrivée est permise.
+
+## Prises par capacité (`tourmaline-sockets`, 0.13.0)
+
+Ce que se disent une application et le service réseau de Silex : une trame
+par message du noyau, 256 octets au plus. Sans entrée-sortie ; les octets
+des connexions ne passent pas par ces trames (anneaux de mémoire partagée).
+
+| Demande | Réponse |
+|---|---|
+| `Resolve { name }` | `Resolved { addresses (1 à 8), ttl_s }` |
+| `Open { protocol }` | `Opened { socket }` |
+| `Connect { socket, address, port }` | `Done` : c'est parti ; la suite se lit par `Status` |
+| `Status { socket }` | `State(Connecting \| Connected \| Failed(raison) \| Closed)` |
+| `Listen { socket, port, backlog (1 à 8) }` | `Done` |
+| `Accept { socket }` | `Accepted { socket, address, port }` ou `WouldBlock` |
+| `SendTo { socket, address, port, length (1 472 au plus) }` | `Done` |
+| `Shutdown { socket, half }`, `Close { socket }` | `Done` |
+| `Info` | `Info { address, link_up }` |
+| toute demande | `Refused(Code)` (politique, codes de `tourmaline-policy`) ou `Failed(Failure)` |
+
+Trame : code, version (1), deux octets nuls, argument `u32` petit-boutiste,
+corps. **Hostile dans les deux sens** : `Request::decode` (le service lit
+des clients quelconques) et `Reply::decode` (le client ne tient pas le
+service pour sûr) refusent tout écart — code inconnu, version autre, octet
+réservé, corps d'une autre taille, port 0, nom mal formé, numéro de refus
+inconnu. Une trame acceptée n'a qu'une écriture : la réécrire rend les
+mêmes octets.
+
+- `Client` : une demande à la fois ; une réponse bien formée mais sans
+  rapport avec la demande en cours (`Reply::answers`) est refusée.
+- `Table` : les prises du service — propriétaire, protocole, état
+  (`Fresh`, `Connecting`, `Connected`, `Listening`, `Failed(raison)`,
+  `Closed`). Un numéro de prise porte sa génération : périmé, ou d'un
+  autre client, il ne désigne rien, et la réponse est la même
+  (`BadSocket`). Les états ne changent que par les passages qui existent
+  (`Table::set` : neuve → en connexion ou en écoute ; en connexion →
+  connectée ou échouée ; connectée → finie) ; une connexion arrivée naît
+  connectée par `Table::accept`. Le propriétaire est l'étiquette de
+  l'**application** : deux processus d'une même application partagent
+  leurs prises.
+
+**Savoir si une connexion a réussi.** Le service envoie **une**
+notification, qui veut dire « quelque chose a changé » et rien de plus :
+des notifications se fondent et se perdent. La vérité est l'état relu par
+`Status` : en cours, connectée, échouée (refusée, délai passé,
+injoignable) ou finie. Une prise échouée ou finie n'admet plus que
+`Status` et `Close`.
+
+**L'ordre décodage → table → politique → pile est tenu par les types.**
+
+```rust,ignore
+let demande = Request::decode(trame)?;                  // 1. le fil
+let admise = table.admit(etiquette, &demande)?;         // 2. la table  → Admitted
+let accordee = admise.judge(&mut moteur, maintenant)?;  // 3. la politique → Judged
+servir(accordee, &mut pile);                            // 4. la pile, jeton consommé
+```
+
+`Admitted` et `Judged` ne se construisent pas autrement : une fonction du
+service qui prend un `Judged` ne peut pas être appelée sans que la table
+puis le moteur aient dit oui. **Par valeur, et tout de suite** : le jeton
+dit ce que la politique accordait à l'instant du jugement, pour un
+geste ; gardé, il survivrait à une coupure de l'application ou à la fin
+d'un nom. **Ce que les types ne tiennent pas** : la pile ne connaît pas
+ce jeton (`Stack::tcp_connect` prend une adresse et un port) ; ne
+l'appeler qu'un `Judged` en main est la discipline du service. `judge` appelle le geste du moteur qui
+correspond à la demande (`resolve`, `open`, `connect`, `listen`,
+`send_to` à chaque datagramme) ; `Accept`, `Shutdown`, `Close`, `Status`
+et `Info` n'atteignent aucun pair nouveau. Restent au service :
+`Engine::open` avant `Table::accept` (une connexion prise est une prise de
+plus), `Engine::release` si la table est pleine après un `open` accordé,
+`Engine::release` seulement si `Table::close` a rendu vrai et quand la
+pile a rendu la place, la fin de chaque résolution, et **les écoutes** :
+ni le moteur ni la table ne savent quelle prise écoute quel port, le
+service le retient. À la fermeture d'une prise à l'écoute,
+`Engine::unlisten` de son port **avant** `Engine::release` — sans quoi
+`release` fait cesser l'écoute la plus récente de l'application (avec 22
+puis 80, fermer 22 tue 80) ; de même si la pile refuse une écoute que la
+politique vient d'accorder (sinon le port reste pris, `InUse`).
+
+**Un manifeste ne promet rien que le fil ne sait faire** :
+`check_manifest(&entrées)` refuse `listen udp` (ni écoute ni réception UDP
+ici) et un nom de `hosts(…)` de plus de 248 octets (il ne tient pas dans
+une demande). À appeler à la lecture du manifeste.
+
+Non couvert : la réception UDP ; la notification et les anneaux, qui sont
+du noyau et de l'assemblage ; le service lui-même, qui relie cette table,
+`tourmaline-policy` et la pile. `Client` reconnaît une réponse par son
+genre : il suppose que le noyau lie chaque réponse à sa demande (après un
+abandon sur un canal qui ne le garantirait pas, changer de canal).
 
 ## Révocation des certificats
 

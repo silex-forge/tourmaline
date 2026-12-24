@@ -1,0 +1,15 @@
+[package]
+name = "tourmaline-sockets"
+description = "Protocole des prises réseau par capacité de Tourmaline, sans entrée-sortie : trames d'au plus 256 octets lues comme des données hostiles dans les deux sens, client qui refuse toute réponse sans rapport avec sa demande, table des prises du serveur"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tourmaline-policy.workspace = true
+
+[lints]
+workspace = true

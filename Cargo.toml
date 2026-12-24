@@ -10,13 +10,14 @@ members = [
     "crates/tourmaline-manager",
     "crates/tourmaline-policy",
     "crates/tourmaline-sim",
+    "crates/tourmaline-sockets",
     "crates/tourmaline-stack",
     "crates/tourmaline-tls",
     "crates/tourmaline-wpa",
 ]
 
 [workspace.package]
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/silex-forge/tourmaline"
@@ -27,6 +28,7 @@ publish = false
 tourmaline-http = { path = "crates/tourmaline-http" }
 tourmaline-link = { path = "crates/tourmaline-link" }
 tourmaline-manager = { path = "crates/tourmaline-manager" }
+tourmaline-policy = { path = "crates/tourmaline-policy" }
 tourmaline-sim = { path = "crates/tourmaline-sim" }
 tourmaline-stack = { path = "crates/tourmaline-stack" }
 tourmaline-tls = { path = "crates/tourmaline-tls" }
