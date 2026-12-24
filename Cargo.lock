@@ -934,26 +934,30 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-http"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "zeroize",
 ]
 
 [[package]]
 name = "tourmaline-link"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "tourmaline-manager"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",
 ]
 
 [[package]]
+name = "tourmaline-policy"
+version = "0.12.0"
+
+[[package]]
 name = "tourmaline-sim"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "heapless",
  "onyx-crypto",
@@ -966,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-stack"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "smoltcp",
  "tourmaline-link",
@@ -975,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-tls"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "ed25519-dalek",
  "onyx-crypto",
@@ -993,7 +997,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-wpa"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",

@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.11.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.12.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -21,6 +21,12 @@ Wi-Fi jamais effacée par un refus) dans
 `docs/audit/2026-12-24-audit-independant.md` ; sous Silex, sous QEMU, adresse par
 DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 (TLS n'est pas encore branché dans l'assemblage).
+
+**Ce qui n'a pas encore tourné sous Silex** : l'assemblage publié emploie
+Tourmaline 0.9.1. Rien des versions 0.10.0 à 0.12.0 n'a tourné sous Silex,
+ni sous QEMU ni sur matériel : tout y est essayé sur l'hôte, dans le
+réseau simulé. `tourmaline-policy` n'est encore branchée à aucun service :
+aucun geste d'aucune application n'est jugé par elle aujourd'hui.
 
 ## Ce que fait Tourmaline
 
@@ -141,6 +147,7 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
 | `tourmaline-tls` | client TLS 1.3 : `rustls` sans entrée-sortie sur le fournisseur d'Onyx, porté par le TCP de `tourmaline-stack` ; racines publiques ; révocation par des CRL fournies (`RevocationLists`) |
 | `tourmaline-http` | client HTTP/1.1 sans entrée-sortie : en-tête d'une demande, réponse hostile lue de façon incrémentale et bornée (longueur, morceaux, jusqu'à la fermeture), corps rendu en flux |
+| `tourmaline-policy` | politique réseau par application (le moteur du pare-feu) : entrées du manifeste, inclusion exacte, décision pure à refus par défaut, quotas, taux, journal borné à codes stables |
 | `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur TCP de la passerelle — écho ou service branché, HTTPS dans les essais de TLS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
@@ -273,6 +280,140 @@ serveur qui se tait au milieu d'une ligne ne produit aucune erreur ;
 `TlsStream::abort`), et le format SSE lui-même, qui se lit au-dessus. Le
 cadrage par morceaux coûte cinq octets au moins par morceau, que rien ne
 borne : des morceaux d'un octet sont le rythme légitime d'un flux.
+
+## Politique réseau par application (`tourmaline-policy`, 0.12.0)
+
+Le moteur du pare-feu de Silex : pur, sans entrée-sortie, sans horloge
+(l'instant est donné), sans dépendance. **Tout est refusé par défaut** ;
+un geste n'est accordé que si **une même entrée** du manifeste de
+l'application en couvre le sens, le protocole, le port et le pair.
+
+```text
+network = [connect tcp 22 internet, connect tcp 443 hosts(api.exemple.org),
+           listen tcp 8000-8010 9000 local, connect udp 53 ranges(192.168.1.1/32)]
+```
+
+Une entrée : `connect|listen` · `tcp|udp` · une à huit plages de ports
+séparées par des espaces · une portée. Rien n'est deviné : pas de port 0,
+pas de « tous les ports » autrement qu'écrit `1-65535`, pas d'écoute par
+noms. Les seuls blancs sont l'espace et la tabulation (un saut de ligne
+ou une espace insécable rend l'entrée fausse) ; seize entrées au plus,
+jugé dès la lecture.
+
+`is_wide(&entrées)` dit si la **liste**, prise ensemble, donne tous les
+ports de tout l'internet ou plus (`ranges(0.0.0.0/0)`, deux entrées qui
+se partagent les ports ou les adresses). C'est le cas extrême, qu'un port
+de moins suffit à manquer (`1-65534 internet`) : pour l'avertissement à
+montrer à l'utilisateur, `internet_ports(&entrées)` compte les ports
+ouverts vers tout l'internet (pour le sens et le protocole qui en donnent
+le plus), à comparer à `WIDE_PORTS` (1 024).
+
+| Portée | Pairs couverts |
+|---|---|
+| `loopback` | `127.0.0.0/8` |
+| `local` | `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16` |
+| `internet` | le reste, sauf `0.0.0.0/8`, `100.64.0.0/10`, les blocs réservés `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `198.18.0.0/15`, `198.51.100.0/24`, `203.0.113.0/24`, et tout à partir de `224.0.0.0` |
+| `ranges(a.b.c.d/n, …)` | exactement ces blocs (huit au plus) |
+| `hosts(nom, …)` | les adresses **de l'internet** qu'une résolution passée par le moteur a rendues pour ces noms (huit au plus), tant qu'elle vit (une minute au moins, une heure au plus) |
+
+Les trois portées fixes sont disjointes et ne dépendent pas du bail :
+`internet` ne donne pas le réseau local. C'est ce qui rend
+`Entry::includes` — une demande est-elle incluse dans une déclaration ? —
+exacte.
+
+**Un nom n'ouvre que l'internet.** Qui tient le nom, ou qui répond au
+DNS, choisit ce qu'il rend. Une adresse rendue pour un nom de `hosts(…)`
+n'est suivie que si elle est de l'internet. Le réseau local, la boucle,
+`0/8`, `100.64/10`, les blocs réservés, la multidiffusion et la diffusion
+ne passent jamais par un nom, quoi que donnent les autres entrées : avec
+`connect tcp 22 local` et `connect tcp 443 hosts(x)`, un DNS menteur ne
+peut pas ouvrir `192.168.1.1:443`. Une machine du réseau local ne se
+joint que par une entrée qui donne son adresse elle-même (`local`,
+`ranges(…)`), à ses propres ports — son nom se résout, mais n'ouvre rien
+de plus. C'est jugé à chaque connexion.
+
+**Une résolution sort de la machine**, et n'est permise que dans la
+mesure de ce que l'application peut atteindre : un nom que l'une de ses
+entrées nomme ; tout nom si elle a tout l'internet ; les seuls noms
+`….local` et `….home.arpa` si elle n'a que `local` (le suffixe du bail
+n'en est pas : un serveur DHCP hostile le choisirait). **Ces noms-là
+partent quand même au serveur DNS du bail**, comme les autres : la pile
+n'a pas de mDNS, et un nom `….local` ou `….home.arpa` est donc lu par ce
+serveur, et par qui écoute le lien. Pour qui a
+l'internet le canal demeure par nature ; il est borné (huit résolutions
+d'affilée puis deux par seconde, deux en cours à la fois), compté
+(`Engine::resolutions`), et chaque refus est au journal avec le nom.
+
+```rust,ignore
+let mut moteur = Engine::new(Limits::DEFAULT);
+moteur.add(maintenant, AppId(7), AppPolicy::new(parse_list(ligne_network)?))?;
+moteur.open(maintenant, AppId(7), Protocol::Tcp)?;                  // quota de prises
+moteur.connect(maintenant, AppId(7), Protocol::Tcp, adresse, 22)?;  // Err(Code::Port)…
+let nom = moteur.resolve(maintenant, AppId(7), "api.exemple.org")?; // puis la question au DNS
+moteur.resolved(maintenant, AppId(7), &nom, &adresses, None);       // ou moteur.unresolved(…)
+moteur.release(AppId(7));                         // quand la PILE a rendu la place
+for refus in moteur.journal() { /* refus.code.as_str() == "net.refused.port" */ }
+```
+
+Gestes jugés : `open` (protocole, quota : 2 prises par application par
+défaut, 4 en tout — les quatre places TCP de la pile ; **tant que la
+pile n'en a que quatre, deux applications au quota par défaut les
+prennent toutes et la troisième reçoit `Quota`** ; la ligne `sockets` d'un
+manifeste n'a pas de plafond propre, seul le total de quatre la borne),
+`resolve` puis
+`resolved` ou `unresolved` (noms), `connect` (10 nouvelles connexions par
+seconde), `send_to` (chaque datagramme), `listen` (une écoute tient une
+prise ouverte ; un port n'a qu'une écoute par protocole dans toute la
+machine, sinon `InUse`), `inbound` (ce qui entre : port et portée du
+pair ; 3 arrivées par seconde et par pair, 10 par écoute, 50 en tout),
+`bytes` (débit, seau à jetons). `release` rend une prise : à appeler quand
+la pile a rendu la place, pas quand l'application ferme.
+
+L'utilisateur ne peut que restreindre (`Restriction` : entrées retirées,
+débit baissé, application coupée). Une entrée retirée est désignée par
+**elle-même**, pas par son rang, et comparée par son sens, pas par son
+écriture (`Entry::same_as` : `443 80` et `80 443`, `1-10 11-20` et
+`1-20` sont la même entrée) : un manifeste réordonné ou réécrit par une
+mise à jour ne rend pas ce qui avait été ôté. Une entrée **changée** (une
+plage de plus) est une autre entrée, que l'utilisateur n'a pas vue : le
+réglage ne la retire pas, et `Engine::unmatched` rend les réglages
+devenus sans effet, à montrer.
+
+Tout refus rend un `Code` à nom et numéro stables — `net.refused.port`,
+`.scope`, `.direction`, `.protocol`, `.quota`, `.rate`, `.name`,
+`.revoked`, `.in_use` — et entre au journal : 256 entrées, jamais de
+contenu. Les refus pareils d'une même minute font une ligne et un compte,
+sortants comme entrants. Une application n'y a que 32 lignes : sa part
+pleine, ses refus suivants de la minute ne sont pas gardés ; la minute
+passée, ses lignes les plus anciennes cèdent la place aux nouvelles. Elle
+ne peut pas chasser les refus des autres. **Elle peut effacer les
+siens** — trente-deux refus nouveaux, une minute après, remplacent toute
+sa part — mais jamais en silence : tout refus qui n'est pas, ou plus, au
+journal est compté (`Engine::journal_lost`, un seul compte pour toutes
+les applications), ligne chassée d'un anneau plein comprise. Les comptes
+du journal et ce nombre font toujours le total des refus.
+
+Ce que le moteur ne sait pas, et que `reseau` doit tenir :
+- **la diffusion du sous-réseau** (`192.168.1.255`) : les portées ne
+  connaissent pas le bail, `local` la donne ; à refuser à l'envoi ;
+- **la boucle** : la pile n'a pas d'interface de boucle, un paquet vers
+  `127.0.0.1` suivrait la route par défaut ; `127/8` est à refuser vers
+  la carte tant qu'elle n'existe pas, quoi que dise une entrée `loopback` ;
+- **un réseau local à adresses publiques** : `internet` y atteint les
+  voisins ; en `100.64/10`, `local` ne les atteint pas (`ranges` le peut) ;
+- **la durée de vie d'un nom** : la pile ne la donne pas encore
+  (`resolved(…, None)` vaut une minute) ;
+- **les adresses de source forgées** du réseau local tournent la part par
+  pair des arrivées ; les taux par écoute et commun restent.
+
+Propriétés à graine fixe : rien n'est accordé hors d'une entrée (le moteur
+comparé à la définition écrite à part, 120 000 gestes), l'inclusion est
+exacte (40 000 paires jugées aux bords), un réglage n'accorde jamais plus,
+une entrée large le reste dans toute liste.
+
+Non couvert : IPv6 ; les prises elles-mêmes (`tourmaline-sockets`, à
+venir) ; le filtre de ce qui entre avant la pile (à venir) — ce moteur
+dit seulement si une arrivée est permise.
 
 ## Révocation des certificats
 

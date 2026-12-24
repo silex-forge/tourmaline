@@ -1,5 +1,176 @@
 # Journal des versions de Tourmaline
 
+## 0.12.0 — 2026-12-24 · « Rien d'accordé hors d'une entrée »
+
+Nouvelle crate **`tourmaline-policy`** : le moteur de politique réseau par
+application, jalon H1 de la conception du pare-feu et des prises par
+capacité. Pur, `no_std` + `alloc`, sans entrée-sortie, sans horloge, sans
+dépendance. **Sujet sensible** (c'est le pare-feu) : à relire.
+
+**`tourmaline-policy` n'est encore branchée à aucun service** : aucun
+geste d'aucune application n'est jugé par elle. Rien de cette version n'a
+tourné sous Silex, ni sous QEMU ni sur matériel ; tout est essayé sur
+l'hôte.
+
+- **Entrées du manifeste** (`Entry::parse`, `parse_list`) :
+  `connect|listen tcp|udp <ports> <portée>` — une à huit plages de ports
+  séparées par des espaces, portée `loopback`, `local`, `internet`,
+  `hosts(nom, …)` ou `ranges(a.b.c.d/n, …)` (huit noms ou blocs au plus).
+  Lecture stricte : pas de port 0 ni de zéro de tête, bloc sans bits
+  d'hôte, pas d'écoute par noms, aucune forme abrégée de « tous les
+  ports », pour seuls blancs l'espace et la tabulation, seize entrées au
+  plus (`TooManyEntries`, jugé à la lecture). `Display` écrit ce que
+  `parse` relit à l'identique.
+- **`is_wide(&entrées)`** dit si la liste, prise ensemble, donne tous les
+  ports de tout l'internet ou plus : jugement exact, par tranches de
+  ports et réunion des adresses. `Entry::is_wide` en est le cas d'une
+  seule entrée.
+- **Portées fixes et disjointes**, indépendantes du bail : `loopback`
+  (`127/8`), `local` (`10/8`, `172.16/12`, `192.168/16`, `169.254/16`),
+  `internet` (le reste, sauf `0/8`, `100.64/10`, les blocs réservés
+  `192.0.0.0/24`, `192.0.2.0/24`, `192.88.99.0/24`, `198.18.0.0/15`,
+  `198.51.100.0/24`, `203.0.113.0/24`, et tout à partir de `224.0.0.0`).
+  `internet` ne donne pas le réseau local.
+- **Inclusion exacte** (`Entry::includes`) : même sens, même protocole,
+  ports et pairs de la demande tous couverts (plages et blocs réunis
+  avant de juger) ; des noms ne sont inclus que dans des noms.
+- **Moteur** (`Engine`) à refus par défaut : un geste n'est accordé que si
+  une même entrée en couvre le sens, le protocole, le port et le pair.
+  Jugés : `open` (protocole ; quota de prises, 2 par application par
+  défaut, 4 en tout : les quatre places TCP de la pile) et `release`
+  (quand la pile a rendu la place), `resolve` puis `resolved` ou
+  `unresolved`, `connect` (10 nouvelles connexions par seconde),
+  `send_to` (chaque datagramme), `listen` (une écoute tient une prise
+  ouverte, un port n'a qu'une écoute par protocole dans la machine),
+  `inbound` (port et portée du pair ; 3 arrivées par seconde et par pair,
+  10 par écoute, 50 en tout), `bytes` (débit par seau à jetons, `Bucket`).
+- **Noms** : un nom n'ouvre que les adresses qu'il a rendues, pour cette
+  application, une minute au moins et une heure au plus (16 noms, 8
+  adresses par nom) — et seulement celles de l'internet : jamais le
+  réseau local, la boucle, la diffusion ni un bloc réservé, quoi que
+  donnent les autres entrées. Les noms `….local` et `….home.arpa` partent
+  au serveur DNS du bail comme les autres (pas de mDNS). Une résolution n'est
+  permise que pour un nom nommé, pour tout nom à qui a tout l'internet,
+  pour les seuls `….local` et `….home.arpa` à qui n'a que `local` ; huit
+  d'affilée puis deux par seconde, deux en cours ; comptées
+  (`Engine::resolutions`). Une réponse n'est retenue que pour une
+  question en cours.
+- **L'utilisateur ne peut que restreindre** (`Restriction`) : entrées
+  retirées (désignées par elles-mêmes, non par leur rang), débit baissé
+  (le plus bas vaut), application coupée — tout rend alors `Revoked`, ses
+  écoutes, ses noms et ses questions sont oubliés.
+- **Codes stables** (`Code`, nom et numéro) : `net.refused.port` (1),
+  `.scope` (2), `.direction` (3), `.protocol` (4), `.quota` (5), `.rate`
+  (6), `.name` (7), `.revoked` (8), `.in_use` (9).
+- **Journal** borné (256 entrées, 32 par application), sans contenu ; les
+  refus pareils d'une même minute font une ligne et un compte, sortants
+  comme entrants ; une application qui remplit sa part en moins d'une
+  minute perd ses refus suivants, comptés (`Engine::journal_lost`), pas
+  les premiers ni ceux des autres ; l'anneau plein, c'est qui tient le
+  plus de lignes qui cède sa plus ancienne.
+- **Essais** : 43, dont quatre propriétés à graine fixe — rien n'est
+  accordé hors d'une entrée (120 000 gestes, le moteur comparé à la
+  définition écrite à part), inclusion exacte (40 000 paires, jugées aux
+  bords des plages et des blocs), un réglage n'accorde jamais plus
+  (90 000 gestes sur deux moteurs), une entrée large le reste dans toute
+  liste ; les trois portées comparées à leur définition sur 200 000
+  adresses et à chaque bord de bloc.
+- **Mutants** (`cargo mutants -p tourmaline-policy`, hors de la porte),
+  campagne d'avant la relecture : 257 mutants, 37 non compilables, aucun
+  survivant. Dix avaient d'abord survécu, sans qu'aucun ne cache une
+  faute du code : sept équivalents, ôtés en simplifiant (bornes jugées
+  deux fois, aiguillage du journal, comparaison de rangs) ; trois lacunes
+  des essais, fermées (`22-+23` et `/008` refusés, deux écoutes du même
+  port en TCP et en UDP tenues à part). Au passage, un préfixe à zéro de
+  tête (`/08`), jusque-là lu, est refusé comme un port l'est. Cette
+  campagne n'a pas été rejouée sur le code corrigé : les correctifs de la
+  relecture ont été jugés par 32 mutations à la main, toutes vues
+  rouges sauf une, équivalente (chercher la fin d'un mot par tout blanc
+  Unicode plutôt que par l'espace et la tabulation : le mot suivant
+  commence alors par ce blanc et l'entrée est refusée de même). Deux
+  avaient d'abord survécu : l'une était du code sans effet, ôté (juger
+  aussi le premier port de chaque plage), l'autre un essai trop faible
+  (borne de la table des pairs), refait.
+- **Honnêteté sur la méthode** : essais et code ont été écrits ensemble ;
+  les propriétés ont été vertes dès la première exécution. Ce sont les
+  mutants qui jugent ici la valeur des essais, pas un rouge initial. Il
+  en va de même des suites de la relecture : chaque correctif a été ôté
+  à la main pour voir un essai rougir.
+- **Suites de la relecture indépendante** (tout traité, dans cette
+  version même) :
+  - *P1* — `hosts(…)` ouvrait la box, la boucle et la diffusion si le DNS
+    le disait : voir « Noms ». Essai : les six adresses de la relecture,
+    six autres, seules et mêlées à une adresse publique.
+  - *P2* — la résolution, canal de fuite sans borne ni trace (1 000 noms
+    publics résolus par une application qui n'avait que `local`) : noms
+    locaux seulement pour `local`, taux, borne des questions en cours,
+    compte. Pour `internet` le canal demeure, borné et dit. La
+    conception (tableau 2.5) est corrigée aussi.
+  - *P3* — une application effaçait ses traces, et celles des autres,
+    par 256 refus : voir « Journal ».
+  - *P4* — `is_wide` ne voyait ni `ranges(0.0.0.0/0)` ni deux entrées
+    qui se partagent les ports : c'est la liste qui est jugée.
+  - *P5* — six blocs réservés ôtés d'`internet`.
+  - *P6, P7, P13* — ce que le moteur ne sait pas (diffusion du
+    sous-réseau, boucle sans interface, durée de vie d'un nom que la pile
+    ne donne pas) est écrit au README, pour `reseau` ; `resolved` prend
+    `Option<u64>`.
+  - *P8* — `Restriction::removed` par rang : par entrée.
+  - *P9* — quotas alignés sur les quatre places TCP ; `close` devient
+    `release`, à appeler quand la pile a rendu la place.
+  - *P10* — `listen` : un port, une écoute (`InUse`) ; une écoute, une
+    prise (`Quota`) ; une prise rendue sans `unlisten` fait cesser
+    l'écoute la plus récente.
+  - *P11* — part par pair du taux des arrivées (`Limits::inbound_per_peer`,
+    16 pairs suivis). Des sources forgées la tournent : dit.
+  - *P12* — tout blanc Unicode séparait les mots ; `parse_list` ne
+    bornait pas le nombre d'entrées.
+  - *Seconde relecture* (tout traité ici) :
+    - *N1 (P1)* — avec `connect tcp 22 local` et
+      `connect tcp 443 hosts(x)`, un DNS menteur ouvrait
+      `192.168.1.1:443` : une adresse locale rendue pour un nom passait
+      dès qu'une **autre** entrée donnait cette adresse, à un autre port.
+      Un nom n'ouvre plus que l'internet ; la portée d'une entrée par nom
+      ne s'unit à aucune autre. Essai du cas, vu rouge.
+    - *N2 (P3)* — une application effaçait encore sa trace en une minute,
+      `journal_lost` à 0 : une ligne qui cède sa place (part pleine après
+      une minute, anneau plein) est comptée perdue avec son compte. Les
+      comptes du journal et `journal_lost` font toujours le total des
+      refus. **Limite dite** : elle peut toujours effacer ses lignes ; le
+      compte est commun à toutes les applications.
+    - *N7 (P8)* — le réglage comparait l'écriture : `443 80` ne retirait
+      pas `80 443`. Comparaison de sens (`Entry::same_as`, inclusion dans
+      les deux sens) ; `Engine::unmatched` rend les réglages devenus sans
+      effet.
+    - *N8* — dit : `….local` et `….home.arpa` vont au serveur DNS du
+      bail.
+    - *N9* — `is_wide` ne dit que le cas extrême (`1-65534 internet` n'en
+      est pas) : `internet_ports` compte les ports ouverts vers tout
+      l'internet, `WIDE_PORTS` (1 024) est le seuil proposé. `is_wide`
+      garde son sens exact et se calcule par lui.
+    - *N10* — dit : avec quatre places, deux applications au quota par
+      défaut les prennent toutes ; la ligne `sockets` n'a pas de plafond
+      propre.
+    - Deux mutations survivantes tuées par des essais : `restrict` qui ne
+      vide plus les questions en attente (une réponse tardive était
+      retenue après rétablissement), `peer_arrives` qui ne rafraîchit
+      plus l'instant où un pair est vu. Dix-huit mutations à la main
+      sur ce tour, toutes vues rouges.
+- **Ruptures depuis la version relue** (jamais publiée) : `Restriction`
+  n'est plus `Copy` et `removed` est un `Vec<Entry>` ; `Engine::close`
+  devient `release` ; `resolved` prend `Option<u64>` et rend `bool` ;
+  `Limits` gagne `inbound_per_peer` ; `Code::ALL` a neuf codes ;
+  `EntryError::TooManyEntries` ; valeurs par défaut des quotas.
+- **Choix à confirmer** (la conception ne les fixe pas) : la définition
+  exacte de `local` et d'`internet` ci-dessus (portées fixes plutôt que le
+  sous-réseau du bail ; `100.64.0.0/10` dans aucune des deux) ; les ports
+  séparés par des espaces et non des virgules (la virgule sépare les
+  entrées) ; les bornes de vie d'un nom ; une application inconnue reçoit
+  `net.refused.direction` ; `icmp` et le sens `both` de l'étape 3 ne sont
+  pas repris (la conception du pare-feu ne les a plus) ; le suffixe du
+  bail n'est pas un nom local ; la part par pair (3 par seconde) ; le
+  taux des résolutions (8 puis 2 par seconde, 2 en cours).
+
 ## 0.11.0 — 2026-12-24 · « HTTP, par morceaux et sans confiance »
 
 Nouvelle crate **`tourmaline-http`** : le client HTTP/1.1 que demandent le

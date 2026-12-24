@@ -1,0 +1,12 @@
+[package]
+name = "tourmaline-policy"
+description = "Politique réseau par application de Tourmaline : entrées du manifeste (sens, protocole, ports, portée), inclusion exacte, moteur de décision pur à refus par défaut, quotas, taux et journal borné à codes stables"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
