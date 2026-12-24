@@ -21,6 +21,38 @@ const PLAIN_CHUNK: usize = 16 * 1024;
 /// attend. Sans cette borne, un serveur qui envoie sans fin remplirait la
 /// mémoire d'un lecteur lent.
 pub const PLAIN_BACKLOG: usize = 64 * 1024;
+/// Octets chiffrés reçus que la session garde au plus sans que `rustls`
+/// les ait rendus : le plus grand message de poignée de main qu'il accepte
+/// (64 Kio et son en-tête) et un enregistrement plein. `rustls` garde
+/// dans le tampon de l'appelant chaque enregistrement d'un message
+/// incomplet, en-têtes et étiquettes compris : livré octet par octet, un
+/// message de 64 Kio ferait tenir 393 Kio en clair, 1,5 Mio chiffré. Au-delà
+/// de cette borne la session échoue ([`TlsError::Protocol`]) : un serveur
+/// qui émiette un grand message en enregistrements de moins d'une centaine
+/// d'octets est refusé.
+pub const INCOMING_LIMIT: usize = 0xffff + 4 + RECORD_ROOM;
+/// Le plus haut du tas d'une session avec un serveur honnête à chaîne
+/// courte (racine, intermédiaire, feuille en Ed25519, listes de révocation
+/// ou non) dont le client lit la réponse à mesure : mesuré à 21 Kio (essai
+/// `a_strict_session_is_measured`), 7 Kio session ouverte, rien après. Ce
+/// n'est PAS une borne : voir [`SESSION_HEAP_MAX`].
+pub const SESSION_HEAP_TYPICAL: usize = 32 << 10;
+/// Le plus haut du tas d'une session, quoi qu'envoie le serveur, pour un
+/// appelant qui donne les octets reçus par morceaux de 4 Kio au plus et
+/// cesse au-delà de [`PLAIN_BACKLOG`] (ce que fait [`crate::TlsStream`]) et
+/// qui prend à chaque tour ce qu'il y a à envoyer. Mesuré, en octets
+/// demandés à l'allocateur : 194 Kio pour le plus grand message de poignée
+/// de main tenu incomplet (`the_largest_handshake_message_is_held_within_the_bound`,
+/// `a_handshake_in_crumbs_is_cut_short`), 149 Kio pour un client inondé qui
+/// ne lit rien (`a_flooded_idle_session_is_measured`). Les deux tampons
+/// pleins ensemble (texte clair en attente et grand message d'après la
+/// poignée de main, incomplet) ne sont pas mesurés, faute d'un serveur
+/// d'essai qui le fasse ; par leurs bornes — chacun au plus sa limite, un
+/// morceau et un enregistrement, doublé par la croissance du `Vec`, plus
+/// l'ancien bloc pendant une recopie — ils tiennent sous cette constante.
+/// Ni la fragmentation ni les en-têtes de bloc de l'allocateur réel ne
+/// sont comptés.
+pub const SESSION_HEAP_MAX: usize = 512 << 10;
 /// Enregistrements tirés au plus de `rustls` après un échec : l'alerte
 /// fatale en est un ; la borne garde la boucle finie.
 const FLUSH_LIMIT: usize = 8;
@@ -174,11 +206,20 @@ impl TlsSession {
     }
 
     /// Octets chiffrés reçus du serveur. À l'appelant de ne plus en donner
-    /// tant que [`Self::pending`] dépasse [`PLAIN_BACKLOG`].
+    /// tant que [`Self::pending`] dépasse [`PLAIN_BACKLOG`], et de les donner
+    /// par petits morceaux : tout `tls` est tenu le temps de l'appel. Si
+    /// `rustls` en garde ensuite plus d'[`INCOMING_LIMIT`] (message de
+    /// poignée de main émietté), la session échoue.
     pub fn received(&mut self, tls: &[u8]) {
         if self.is_live() {
             self.incoming.extend_from_slice(tls);
             self.process();
+            // `rustls` attend la suite d'un message et garde tout ce qu'il
+            // en a reçu : pas au-delà de la borne.
+            if self.is_live() && self.incoming.len() > INCOMING_LIMIT {
+                self.incoming = Vec::new();
+                self.state = TlsState::Failed(TlsError::Protocol);
+            }
         }
     }
 

@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.9.1 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.9.2 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -190,27 +190,65 @@ raison ne dépend pas de l'ordre. Des listes découpées à des points de
 distribution différents sont permises. **Un seul refus fait échouer la configuration** : aucune
 liste n'est écartée en silence, aucun émetteur ne devient « sans liste ».
 
-**Mémoire, mesurée** par un allocateur qui compte (essais
-`the_construction_is_measured_whole` et `a_strict_session_is_measured`,
-sur l'hôte), en fois la taille DER des listes :
+**Mémoire : une règle en constantes, prouvée par la mesure** (0.9.2). Le
+plus haut du tas de la construction entière (`add` de chaque liste puis
+`client_config_with_revocation`) est borné par
+
+    revocation_heap_peak(listes, total, plus_grande)
+      = CRL_HEAP_BASE (16 Kio) + CRL_HEAP_PER_LIST (2 Kio) × listes
+      + CRL_HEAP_PER_BYTE (7) × total + CRL_HEAP_PER_LARGEST_BYTE (9) × plus_grande
+
+en comptant **toutes les listes données, refusées comprises**. Une liste
+seule de 128 Kio : 2,1 Mio garantis. L'essai
+`the_heap_rule_holds_for_every_shape` mesure avec un allocateur qui compte
+(octets demandés, une recopie comptant l'ancien bloc et le nouveau) 210
+formes et rougit si l'une dépasse la règle ; au plus près, la
+mesure en atteint 87 %. La règle en prose de la 0.9.1 (« 6 fois le total plus
+7 fois la plus grande ») était **fausse** sur trois points, que cette mesure
+a montrés : sans terme fixe (7,7 Kio pour une liste vide) ; 13,9 fois et non
+13 pour une liste seule juste après un doublement du `Vec` de
+`rustls-webpki` (2^k + 1 entrées à numéro d'un octet) ; jusqu'à 8,1 fois
+gardées pour 64 petites listes (l'arbre alloue par nœuds de onze entrées).
+
+Mesures de la 0.9.1, toujours tenues (essai
+`the_construction_is_measured_whole`), en fois la taille DER des listes :
 
 | Listes données | Gardé (configuration faite) | Plus haut (`add` + `client_config_with_revocation`) |
 |---|---|---|
 | une de 128 Kio, numéros de 16 octets | 4,33 × | 8,06 × |
-| une de 128 Kio, numéros de 3 octets (entrées minimales) | 5,08 × | 11,67 × |
+| une de 128 Kio, numéros de 3 octets | 5,08 × | 11,67 × |
 | quatre d'1 Mio, numéros de 16 octets | 4,27 × | 5,96 × |
 | quatre d'1 Mio, numéros de 3 octets | 5,01 × | 7,42 × |
 
 Le gardé est l'arbre de numéros de `rustls-webpki`. Le pic vient de son
 analyse (`to_owned`) : un `Vec` de toutes les entrées lues, qui double en
 grandissant, tenu en même temps que l'arbre qu'il remplit, une liste à la
-fois, pendant que le DER de toutes est encore tenu. Règle pour l'appelant :
-prévoir environ **6 fois la taille de toutes les listes, plus 7 fois celle
-de la plus grande**. Une session stricte (racine, intermédiaire, une liste
-par émetteur), poignée de main et page comprises, coûte en plus au client
-21 Kio au plus haut et 7 Kio gardés session ouverte, rien après : autant
-que sans listes (le jugement des listes n'alloue presque rien, les
-tampons d'enregistrement de 16 Kio dominent).
+fois, pendant que le DER de toutes est encore tenu. Non comptés : la copie
+des listes que tient l'appelant, ses racines, la fragmentation et les
+en-têtes de bloc de son allocateur.
+
+**Mémoire d'une session**, deux constantes :
+
+- `SESSION_HEAP_TYPICAL` (32 Kio) : serveur honnête à chaîne courte, réponse
+  lue à mesure ; mesuré 21 Kio au plus haut, 7 Kio session ouverte, rien
+  après, autant avec ou sans listes (`a_strict_session_is_measured`). Ce
+  n'est pas une borne.
+- `SESSION_HEAP_MAX` (512 Kio) : quoi qu'envoie le serveur, pour un appelant
+  qui fait comme `TlsStream` (morceaux de 4 Kio, arrêt au-delà de
+  `PLAIN_BACKLOG`). Mesuré : 194 Kio pour un message de poignée de main de
+  64 Kio tenu incomplet, 149 Kio pour un client inondé qui ne lit rien ; les
+  deux tampons pleins ensemble ne sont pas mesurés, seulement bornés par le
+  raisonnement (commentaire de la constante).
+
+Avant la 0.9.2 il n'y avait **pas de borne** pendant la poignée de main :
+`rustls` garde dans le tampon de l'appelant tous les enregistrements d'un
+message incomplet, et un message de 64 Kio livré octet par octet faisait
+tenir 393 Kio en clair (788 Kio de tas mesurés, sans aucune clé : n'importe
+qui sur le chemin), 1,5 Mio une fois chiffré. La session échoue désormais
+(`TlsError::Protocol`) dès qu'elle garde plus d'`INCOMING_LIMIT` octets
+reçus (82 Kio : le plus grand message et un enregistrement) ; un serveur qui
+émiette un grand message en enregistrements de moins d'une centaine d'octets
+est refusé.
 
 Limites écrites : la racine n'est pas jugée sur `cRLSign` (`rustls-webpki`
 ne garde pas l'usage de clé d'une ancre) ; deux listes du même émetteur

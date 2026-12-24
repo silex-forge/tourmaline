@@ -38,8 +38,9 @@ use tourmaline_stack::{Resolution, Stack};
 use tourmaline_tls::{
     CRL_CLOCK_SKEW, CrlError, CrlRefusal, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, PLAIN_BACKLOG,
     RevocationLists, RevocationPolicy, SecondsClock, TlsError, TlsSession, TlsState, TlsStream,
-    client_config, client_config_with_revocation, public_roots,
+    client_config, client_config_with_revocation, public_roots, revocation_heap_peak,
 };
+use tourmaline_tls::{INCOMING_LIMIT, SESSION_HEAP_MAX, SESSION_HEAP_TYPICAL};
 
 const MAC: MacAddress = MacAddress([0x52, 0x54, 0, 0x12, 0x34, 0x56]);
 /// 2026-12-19 à 0 h UTC, en secondes depuis 1970.
@@ -1746,6 +1747,219 @@ fn the_construction_is_measured_whole() {
     }
 }
 
+/// Une liste de `count` entrées aux numéros de `serial_len` octets,
+/// distincts tant que la longueur le permet (un octet : 126 valeurs).
+fn crl_of_count(issuer: &str, key: &Key, count: usize, serial_len: usize) -> Vec<u8> {
+    let numbers: Vec<Vec<u8>> = (0..count as u64)
+        .map(|n| {
+            if serial_len == 1 {
+                return vec![1 + u8::try_from(n % 126).unwrap()];
+            }
+            let mut serial = vec![0x01; serial_len];
+            let tail = (serial_len - 1).min(8);
+            serial[serial_len - tail..].copy_from_slice(&n.to_be_bytes()[8 - tail..]);
+            if serial_len == 2 {
+                serial[0] = 1 + u8::try_from((n >> 8) % 126).unwrap();
+            }
+            serial
+        })
+        .collect();
+    let refs: Vec<&[u8]> = numbers.iter().map(Vec::as_slice).collect();
+    crl(issuer, key, FRESH, &refs)
+}
+
+/// Le plus haut du tas pour ces listes données dans cet ordre (`add` de
+/// chacune, refusée ou non, puis la configuration si aucune n'est
+/// refusée), ce que la règle garantit pour elles, et combien sont gardées.
+fn rule_cost(roots: RootCertStore, crls: &[Vec<u8>]) -> (usize, usize, usize) {
+    let total: usize = crls.iter().map(Vec::len).sum();
+    let largest = crls.iter().map(Vec::len).max().unwrap_or(0);
+    let start = counting::start();
+    let mut lists = RevocationLists::new(RevocationPolicy::Strict);
+    let mut kept = 0;
+    for crl in crls {
+        kept += usize::from(lists.add(crl).is_ok());
+    }
+    let config = client_config_with_revocation(&URANDOM, Arc::new(SecondsClock(now)), roots, lists);
+    let (_, peak) = counting::since(start);
+    drop(config);
+    (peak, revocation_heap_peak(crls.len(), total, largest), kept)
+}
+
+#[test]
+fn the_heap_rule_holds_for_every_shape() {
+    let key = Key::new();
+    let served = valid();
+    // (cas, listes, nombre de listes refusées attendu).
+    let mut cases: Vec<(String, Vec<Vec<u8>>, usize)> = Vec::new();
+    // Une liste : chaque longueur de numéro, et les nombres d'entrées
+    // autour de chaque doublement du `Vec` de `rustls-webpki` (2^k et
+    // 2^k + 1), jusqu'à 128 Kio puis jusqu'à 1 Mio.
+    for serial_len in [1usize, 2, 3, 16, 20] {
+        let entry = 19 + serial_len;
+        let mut counts = vec![0usize, 1, 2, 3, 5];
+        let mut power = 4usize;
+        while power * entry < MAX_CRL_LEN - 1024 {
+            counts.extend([power, power + 1]);
+            power *= 2;
+        }
+        counts.push(((128 << 10) - 512) / entry);
+        counts.push((MAX_CRL_LEN - 1024) / entry);
+        for count in counts {
+            cases.push((
+                format!("1 liste, {count} entrées de {serial_len} o"),
+                vec![crl_of_count("Autorite", &key, count, serial_len)],
+                0,
+            ));
+        }
+    }
+    // Plusieurs listes : le plus grand nombre, les plus grandes, inégales.
+    let many = |n: usize, count: usize, serial_len: usize| -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|i| crl_of_count(&format!("Autorite {i}"), &key, count, serial_len))
+            .collect()
+    };
+    cases.push(("64 listes vides".into(), many(MAX_CRLS, 0, 3), 0));
+    let small = (1..=24).map(|count| (count, 1));
+    for (count, serial_len) in small.chain([
+        (33, 1),
+        (65, 1),
+        (126, 1),
+        (129, 2),
+        (257, 2),
+        (2049, 2),
+        (2049, 3),
+    ]) {
+        cases.push((
+            format!("64 listes de {count} entrées de {serial_len} o"),
+            many(MAX_CRLS, count, serial_len),
+            0,
+        ));
+    }
+    cases.push(("4 listes d'1 Mio, 3 o".into(), many(4, 47_000, 3), 0));
+    cases.push(("4 listes d'1 Mio, 1 o".into(), many(4, 52_000, 1), 0));
+    let mut uneven = many(8, 17, 3);
+    uneven.push(crl_of_count("Grande", &key, 4097, 1));
+    cases.push(("8 petites puis une grande".into(), uneven.clone(), 0));
+    uneven.rotate_right(1);
+    cases.push(("une grande puis 8 petites".into(), uneven, 0));
+    // Une liste refusée compte comme donnée : un doublon bien plus grand
+    // que la liste gardée, et une grande liste à la dernière entrée fausse.
+    cases.push((
+        "une petite puis son doublon de 4097 entrées".into(),
+        vec![
+            crl_of_count("Autorite", &key, 1, 3),
+            crl_of_count("Autorite", &key, 4097, 1),
+        ],
+        1,
+    ));
+    let mut broken = crl_of_count("Autorite", &key, 4097, 1);
+    let at = broken.len() - 120;
+    broken[at] ^= 0xff;
+    cases.push((
+        "une liste de 4097 entrées, la fin fausse".into(),
+        vec![broken],
+        1,
+    ));
+    // Une liste faite surtout du nom de son émetteur.
+    // (`rustls-webpki` refuse un élément intérieur de plus de 64 Kio).
+    cases.push((
+        "un émetteur au nom de 60 Kio".into(),
+        vec![crl_of_count(&"a".repeat(60 << 10), &key, 1, 3)],
+        0,
+    ));
+    let mut worst = (0.0f64, String::new());
+    let mut failures = Vec::new();
+    for (what, crls, refused) in &cases {
+        let bytes: usize = crls.iter().map(Vec::len).sum();
+        let (peak, bound, kept) = rule_cost(roots_of(&served), crls);
+        assert_eq!(crls.len() - kept, *refused, "{what}");
+        let used = peak as f64 / bound.max(1) as f64;
+        println!(
+            "RÈGLE {what} : {bytes} o de listes, plus haut {peak}, garanti {bound} ({used:.3})"
+        );
+        if used > worst.0 {
+            worst = (used, what.clone());
+        }
+        if peak > bound {
+            failures.push(format!("{what} : {peak} > {bound}"));
+        }
+    }
+    println!("RÈGLE au plus près : {:.3} ({})", worst.0, worst.1);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Le plus haut du tas d'une session qui reçoit `wire` d'un faux serveur,
+/// par morceaux de 4 Kio comme `TlsStream` les donne, et son état final.
+fn hostile_cost(wire: &[u8]) -> (usize, TlsState) {
+    let client = config(public_roots());
+    let start = counting::start();
+    let mut session = TlsSession::new(client, "site.test").unwrap();
+    drop(session.take_outgoing());
+    for chunk in wire.chunks(4096) {
+        session.received(chunk);
+        drop(session.take_outgoing());
+    }
+    let (_, peak) = counting::since(start);
+    (peak, session.state())
+}
+
+/// Un message de poignée de main de type `kind` qui annonce `len` octets,
+/// découpé en enregistrements en clair de `fragment` octets.
+fn fragmented_handshake(kind: u8, len: usize, fragment: usize) -> Vec<u8> {
+    let mut message = vec![kind];
+    message.extend_from_slice(&u32::try_from(len).unwrap().to_be_bytes()[1..]);
+    message.resize(4 + len, 0);
+    let mut wire = Vec::new();
+    for part in message.chunks(fragment) {
+        wire.extend_from_slice(&[0x16, 0x03, 0x03]);
+        wire.extend_from_slice(&u16::try_from(part.len()).unwrap().to_be_bytes());
+        wire.extend_from_slice(part);
+    }
+    wire
+}
+
+#[test]
+fn a_handshake_in_crumbs_is_cut_short() {
+    // Un message de 64 Kio annoncé, livré octet par octet : 393 Kio
+    // d'enregistrements que `rustls` garde tous jusqu'au dernier. La
+    // session échoue dès qu'elle en tient plus d'INCOMING_LIMIT.
+    let mut wire = fragmented_handshake(2, 0xffff, 1);
+    wire.pop();
+    let (peak, state) = hostile_cost(&wire);
+    println!("MESURE poignée en miettes : plus haut {peak}, {state:?}");
+    assert_eq!(state, TlsState::Failed(TlsError::Protocol));
+    assert!(peak <= SESSION_HEAP_MAX, "{peak}");
+}
+
+#[test]
+fn the_largest_handshake_message_is_held_within_the_bound() {
+    // Le plus grand message que `rustls` accepte (64 Kio), en
+    // enregistrements pleins ou petits : tenu en entier, sans échec, sous
+    // la borne. Sans son dernier octet, la session attend encore.
+    for fragment in [16_384, 1_024, 64] {
+        let mut wire = fragmented_handshake(2, 0xffff, fragment);
+        wire.pop();
+        assert!(wire.len() <= INCOMING_LIMIT, "{fragment}");
+        let (peak, state) = hostile_cost(&wire);
+        println!("MESURE message de 64 Kio par {fragment} o : plus haut {peak}, {state:?}");
+        assert_eq!(state, TlsState::Handshaking, "{fragment}");
+        assert!(peak <= SESSION_HEAP_MAX, "{fragment} : {peak}");
+    }
+    // Ce que `rustls` refuse seul, bien avant la borne.
+    let empty: Vec<u8> = [0x16, 0x03, 0x03, 0, 0].repeat(100_000);
+    let ccs: Vec<u8> = [0x14, 0x03, 0x03, 0, 1, 1].repeat(100_000);
+    let mut warnings = fragmented_handshake(2, 0xffff, 16_384);
+    warnings.truncate(60_000);
+    warnings.extend([0x15, 0x03, 0x03, 0, 2, 1, 0].repeat(50_000));
+    for (what, wire) in [("vides", empty), ("CCS", ccs), ("avertissements", warnings)] {
+        let (peak, state) = hostile_cost(&wire);
+        println!("MESURE {what} : plus haut {peak}, {state:?}");
+        assert!(matches!(state, TlsState::Failed(_)), "{what}");
+        assert!(peak <= SESSION_HEAP_MAX, "{what} : {peak}");
+    }
+}
+
 /// Un tuyau entre deux fils, réservé d'avance : y écrire n'alloue pas tant
 /// qu'il tient, et chaque fil ne libère que ce qu'il a alloué lui-même.
 type Pipe = Arc<Mutex<Vec<u8>>>;
@@ -1754,7 +1968,21 @@ type Pipe = Arc<Mutex<Vec<u8>>>;
 /// poignée de main sous `client`, la page reçue, la session gardée ouverte.
 /// (gardé session ouverte, plus haut, gardé après la fin de la session).
 fn session_cost(served: &Pki, client: Arc<ClientConfig>) -> (usize, usize, usize, TlsState) {
+    session_cost_of(served, client, BODY, true)
+}
+
+/// Comme [`session_cost`], la page servie portant `body` ; si `read` est
+/// faux, le client ne lit rien, et, comme `TlsStream`, ne prend plus
+/// d'octets du serveur (par morceaux de 4 Kio) dès que `PLAIN_BACKLOG`
+/// octets de texte clair attendent.
+fn session_cost_of(
+    served: &Pki,
+    client: Arc<ClientConfig>,
+    body: &str,
+    read: bool,
+) -> (usize, usize, usize, TlsState) {
     const ROUNDS: usize = 8;
+    let body = body.to_owned();
     let to_server: Pipe = Arc::new(Mutex::new(Vec::with_capacity(1 << 20)));
     let to_client: Pipe = Arc::new(Mutex::new(Vec::with_capacity(1 << 20)));
     let turn = Arc::new(std::sync::Barrier::new(2));
@@ -1762,7 +1990,8 @@ fn session_cost(served: &Pki, client: Arc<ClientConfig>) -> (usize, usize, usize
         let (to_server, to_client, turn) = (to_server.clone(), to_client.clone(), turn.clone());
         let mut server = ServerConnection::new(server_config(served)).unwrap();
         std::thread::spawn(move || {
-            server.writer().write_all(BODY.as_bytes()).unwrap();
+            server.set_buffer_limit(None);
+            server.writer().write_all(body.as_bytes()).unwrap();
             for _ in 0..ROUNDS {
                 turn.wait();
                 {
@@ -1802,10 +2031,17 @@ fn session_cost(served: &Pki, client: Arc<ClientConfig>) -> (usize, usize, usize
         turn.wait();
         {
             let mut input = to_client.lock().unwrap();
-            session.received(&input);
-            input.clear();
+            let mut taken = 0;
+            for chunk in input.chunks(4096) {
+                if session.pending() >= PLAIN_BACKLOG {
+                    break;
+                }
+                session.received(chunk);
+                taken += chunk.len();
+            }
+            input.drain(..taken);
         }
-        while session.read(&mut page) > 0 {}
+        while read && session.read(&mut page) > 0 {}
     }
     let state = session.state();
     let (open, peak) = counting::since(start);
@@ -1834,7 +2070,23 @@ fn a_strict_session_is_measured() {
     assert_eq!(state, TlsState::Open);
     println!("MESURE session sans listes : gardé ouverte {open_plain}, plus haut {peak_plain}");
     // Bornes écrites dans le README (chiffres arrondis au-dessus).
-    assert!(peak <= 32 << 10, "{peak}");
+    assert!(peak <= SESSION_HEAP_TYPICAL, "{peak}");
+    assert!(peak_plain <= SESSION_HEAP_TYPICAL, "{peak_plain}");
     assert!(open <= 16 << 10, "{open}");
+    assert!(after <= 1 << 10, "{after}");
+}
+
+#[test]
+fn a_flooded_idle_session_is_measured() {
+    // 512 Kio servis à un client qui ne lit rien : la session garde
+    // PLAIN_BACKLOG octets de texte clair et ce qu'un tour ajoute.
+    let served = valid();
+    let body = "a".repeat(512 << 10);
+    let (open, peak, after, state) =
+        session_cost_of(&served, config(roots_of(&served)), &body, false);
+    assert_eq!(state, TlsState::Open);
+    println!("MESURE session inondée : gardé ouverte {open}, plus haut {peak}, après {after}");
+    assert!(open >= PLAIN_BACKLOG, "{open}");
+    assert!(peak <= SESSION_HEAP_MAX, "{peak}");
     assert!(after <= 1 << 10, "{after}");
 }

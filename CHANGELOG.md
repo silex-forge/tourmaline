@@ -1,5 +1,59 @@
 # Journal des versions de Tourmaline
 
+## 0.9.2 — 2026-12-24 · « La règle, en constantes »
+
+L'assemblage borne ses listes de révocation d'après une règle de mémoire
+que Tourmaline n'écrivait qu'en prose. Elle devient des constantes
+publiques, prouvées par des essais qui mesurent — et la mesure a montré que
+la prose était fausse, puis qu'une session n'avait pas de borne pendant sa
+poignée de main. **Sujet sensible** (données hostiles) : à relire.
+
+- **`revocation_heap_peak(listes, total, plus_grande)`**, fonction `const`,
+  et ses facteurs : `CRL_HEAP_BASE` (16 Kio), `CRL_HEAP_PER_LIST` (2 Kio),
+  `CRL_HEAP_PER_BYTE` (7), `CRL_HEAP_PER_LARGEST_BYTE` (9). Le plus haut du
+  tas de la construction entière (`add` puis
+  `client_config_with_revocation`), listes refusées comprises. Une liste
+  de 128 Kio : 2,1 Mio garantis.
+- **Essai `the_heap_rule_holds_for_every_shape`** : allocateur qui compte,
+  210 formes (numéros de 1, 2, 3, 16 et 20 octets ; 0 à
+  52 000 entrées, autour de chaque doublement ; 64 listes de 0 à 24
+  entrées puis jusqu'à 2049 ; quatre d'1 Mio ; grande liste en tête ou en
+  queue ; doublon et liste fausse refusés ; émetteur au nom de 60 Kio). Il
+  rougit si un pic dépasse la règle ; au plus près, 87 %.
+- **La règle de la 0.9.1 était fausse** (« 6 fois le total plus 7 fois la
+  plus grande ») : codée telle quelle, elle est dépassée par 91 des 182
+  formes du premier balayage, dont une liste vide (7,7 Kio
+  fixes, aucun terme fixe dans la règle), une liste seule de 2^k + 1
+  entrées à numéro d'un octet (13,9 fois, pour 13 promis), 64 listes de 17
+  entrées (8,1 fois gardées). Les quatre mesures de la 0.9.1 étaient
+  justes ; c'est la règle qu'on en avait tirée qui ne couvrait ni les
+  petites listes ni le pire moment du doublement. README, commentaires et
+  revue corrigés.
+- **Une session avait un tas sans borne pendant la poignée de main.**
+  `rustls` garde dans le tampon de l'appelant tous les enregistrements
+  d'un message incomplet : un message de 64 Kio annoncé et livré octet par
+  octet faisait tenir 393 Kio (788 Kio de tas mesurés), sans aucune clé,
+  donc par quiconque est sur le chemin ; chiffré par un serveur, 1,5 Mio.
+  Corrigé : **`INCOMING_LIMIT`** (82 Kio : le plus grand message de
+  poignée de main et un enregistrement) ; au-delà la session échoue
+  (`TlsError::Protocol`). Rouge d'abord : `a_handshake_in_crumbs_is_cut_short`
+  (788 396 octets, session encore en attente), vert à 198 572 octets.
+  Conséquence : un serveur qui émiette un grand message en enregistrements
+  de moins d'une centaine d'octets est refusé.
+- **`SESSION_HEAP_TYPICAL`** (32 Kio ; 21 Kio mesurés, serveur honnête à
+  chaîne courte : ce n'est pas une borne) et **`SESSION_HEAP_MAX`**
+  (512 Kio, quoi qu'envoie le serveur, pour un appelant qui fait comme
+  `TlsStream`). Mesuré : 194 Kio (plus grand message tenu incomplet, par
+  enregistrements de 16 Kio, 1 Kio ou 64 octets), 149 Kio (client inondé de
+  512 Kio qui ne lit rien, `a_flooded_idle_session_is_measured`). **Non
+  mesuré** : les deux tampons pleins ensemble (pas de serveur d'essai qui
+  émiette un message d'après la poignée de main) ; borné par le
+  raisonnement écrit sur la constante (environ 375 Kio).
+- Limites : tout est compté en octets demandés à l'allocateur (ni
+  fragmentation, ni en-têtes de bloc) ; `rustls` des essais a `std`
+  (magasin de reprise en mémoire, absent du produit).
+- Aucune dépendance nouvelle. Rupture d'API : aucune (ajouts seulement).
+
 ## 0.9.1 — 2026-12-24 · « Le pic, compté »
 
 Suite du retour de l'assemblage : le « jusqu'à 8,7 fois » de la 0.9.0

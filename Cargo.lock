@@ -934,11 +934,11 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-link"
-version = "0.9.1"
+version = "0.9.2"
 
 [[package]]
 name = "tourmaline-manager"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",
@@ -946,7 +946,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-sim"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "heapless",
  "onyx-crypto",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-stack"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "smoltcp",
  "tourmaline-link",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-tls"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "ed25519-dalek",
  "onyx-crypto",
@@ -984,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "tourmaline-wpa"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "onyx-crypto",
  "tourmaline-link",

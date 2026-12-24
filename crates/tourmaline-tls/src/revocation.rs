@@ -27,19 +27,65 @@ use webpki::{CertRevocationList, OwnedCertRevocationList};
 /// privée ou les listes découpées des autorités publiques tiennent en
 /// quelques dizaines de Kio.
 pub const MAX_CRL_LEN: usize = 1 << 20;
-/// Taille maximale de toutes les listes ensemble, en octets. Coût au tas,
-/// mesuré par un allocateur qui compte (essai
-/// `the_construction_is_measured_whole`, `add` puis
-/// `client_config_with_revocation`) : **gardé** 4,3 à 5,1 fois la taille
-/// des listes (l'arbre de numéros de `rustls-webpki`), **plus haut** jusqu'à
-/// 11,7 fois pour une seule liste aux plus petites entrées (8,1 fois aux
-/// numéros de 16 octets), 6 à 7,4 fois pour quatre listes d'1 Mio. Le pic
-/// vient de l'analyse de `rustls-webpki` (`to_owned`) : un `Vec` de toutes
-/// les entrées lues, qui double en grandissant, tenu en même temps que
-/// l'arbre qu'il remplit, une liste à la fois, pendant que le DER de toutes
-/// est encore tenu. Règle pour l'appelant : prévoir environ 6 fois la
-/// taille de toutes les listes, plus 7 fois celle de la plus grande.
+/// Taille maximale de toutes les listes ensemble, en octets. Ce qu'elles
+/// coûtent au tas : [`revocation_heap_peak`]. Cette borne-ci ne protège
+/// pas un petit tas : la règle donne 37 Mio pour quatre listes d'1 Mio
+/// (31 Mio mesurés).
 pub const MAX_CRLS_TOTAL: usize = 4 << 20;
+/// Octets de tas, au plus haut, par octet de liste **donnée** (toutes
+/// listes ensemble, refusées comprises) : ce qui reste tenu de chaque
+/// liste, son DER et l'arbre de numéros de `rustls-webpki` — 4,3 à 5,1
+/// fois sa taille pour une grande liste, jusqu'à 6,7 fois pour 64 petites
+/// (feuilles de l'arbre à moitié pleines, coût fixe par liste) —, arrondi
+/// au-dessus. Voir [`revocation_heap_peak`].
+pub const CRL_HEAP_PER_BYTE: usize = 7;
+/// Octets de tas en plus, au plus haut, par octet de la plus grande liste
+/// donnée : l'analyse d'une liste par `rustls-webpki` (`to_owned`) tient,
+/// en plus de l'arbre qu'elle remplit, un `Vec` de toutes les entrées qui
+/// double en grandissant ; juste après un doublement (2^k + 1 entrées) et
+/// pour les plus petites entrées (numéro d'un octet, 20 octets de DER),
+/// une liste seule monte à 13,9 fois sa taille (mesuré jusqu'à
+/// [`MAX_CRL_LEN`]). Avec [`CRL_HEAP_PER_BYTE`] : 16 fois, marge comprise.
+pub const CRL_HEAP_PER_LARGEST_BYTE: usize = 9;
+/// Octets de tas indépendants des listes : le fournisseur d'Onyx, le
+/// vérificateur et la configuration de `rustls` (7,7 Kio mesurés pour une
+/// liste vide).
+pub const CRL_HEAP_BASE: usize = 16 << 10;
+/// Octets de tas en plus par liste donnée : l'arbre de `rustls-webpki`
+/// alloue par nœuds entiers (onze entrées), si bien qu'une liste de
+/// quelques entrées tient bien plus que [`CRL_HEAP_PER_BYTE`] fois sa
+/// taille (64 listes de 17 entrées : 8,1 fois mesurés).
+pub const CRL_HEAP_PER_LIST: usize = 2 << 10;
+
+/// Le plus haut du tas que demande, au pire, la construction entière —
+/// chaque [`RevocationLists::add`] puis
+/// [`crate::client_config_with_revocation`] — pour `lists` listes de
+/// `total` octets en tout dont la plus grande en fait `largest`,
+/// **refusées comprises** (une liste refusée est analysée avant de
+/// l'être) : [`CRL_HEAP_BASE`] + [`CRL_HEAP_PER_LIST`] × `lists` +
+/// [`CRL_HEAP_PER_BYTE`] × `total` + [`CRL_HEAP_PER_LARGEST_BYTE`] ×
+/// `largest`.
+///
+/// Garanti par l'essai `the_heap_rule_holds_for_every_shape`, qui mesure
+/// avec un allocateur qui compte : toutes les longueurs de numéro, les
+/// nombres d'entrées autour de chaque doublement jusqu'à [`MAX_CRL_LEN`],
+/// 64 listes de 0 à 24 entrées puis jusqu'à 2049, quatre d'1 Mio, grande liste en tête ou
+/// en queue, doublon et liste fausse refusés. Une mise à jour de `rustls-webpki` qui dépasse la
+/// règle fait rougir l'essai.
+///
+/// Ce qui est compté : les octets demandés à l'allocateur par Tourmaline,
+/// `rustls` et `rustls-webpki`, une recopie (`realloc`) comptant l'ancien
+/// bloc et le nouveau. Ce qui ne l'est pas : la copie des listes que tient
+/// l'appelant, les racines qu'il donne, la fragmentation et les en-têtes
+/// de bloc de son allocateur. Ce qui reste tenu une fois la configuration
+/// faite : 4,3 à 6,7 fois `total`.
+#[must_use]
+pub const fn revocation_heap_peak(lists: usize, total: usize, largest: usize) -> usize {
+    CRL_HEAP_BASE
+        .saturating_add(lists.saturating_mul(CRL_HEAP_PER_LIST))
+        .saturating_add(total.saturating_mul(CRL_HEAP_PER_BYTE))
+        .saturating_add(largest.saturating_mul(CRL_HEAP_PER_LARGEST_BYTE))
+}
 /// Nombre maximal de listes : `rustls-webpki` les parcourt une à une pour
 /// chaque certificat de la chaîne.
 pub const MAX_CRLS: usize = 64;

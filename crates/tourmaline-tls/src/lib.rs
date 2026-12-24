@@ -45,10 +45,14 @@ use rustls::time_provider::TimeProvider;
 use rustls::{ClientConfig, RootCertStore};
 
 pub use revocation::{
-    CRL_CLOCK_SKEW, CrlError, CrlRefusal, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, RevocationLists,
-    RevocationPolicy,
+    CRL_CLOCK_SKEW, CRL_HEAP_BASE, CRL_HEAP_PER_BYTE, CRL_HEAP_PER_LARGEST_BYTE, CRL_HEAP_PER_LIST,
+    CrlError, CrlRefusal, MAX_CRL_LEN, MAX_CRLS, MAX_CRLS_TOTAL, RevocationLists, RevocationPolicy,
+    revocation_heap_peak,
 };
-pub use session::{PLAIN_BACKLOG, TlsError, TlsSession, TlsState};
+pub use session::{
+    INCOMING_LIMIT, PLAIN_BACKLOG, SESSION_HEAP_MAX, SESSION_HEAP_TYPICAL, TlsError, TlsSession,
+    TlsState,
+};
 pub use stream::TlsStream;
 
 /// Une horloge en secondes depuis le 1er janvier 1970 (UTC), `None` si
