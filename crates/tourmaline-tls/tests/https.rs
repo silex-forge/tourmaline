@@ -2268,3 +2268,368 @@ fn an_aborted_stream_gives_its_slot_back_at_once() {
         }
     }
 }
+
+// --- HTTP/1.1 par `tourmaline-http`, de bout en bout -------------------------
+
+/// Un serveur HTTPS qui lit une demande entière (en-tête, puis corps de la
+/// longueur annoncée) et la renvoie **par morceaux** de tailles inégales,
+/// avec un en-tête de fin, puis `close_notify`.
+struct HttpsEcho {
+    conn: ServerConnection,
+    request: Vec<u8>,
+    answered: bool,
+    framing: Framing,
+}
+
+/// Comment le serveur d'essai cadre et finit sa réponse.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    /// Par morceaux, puis `close_notify`.
+    Chunked,
+    /// Sans cadrage (jusqu'à la fermeture), puis `close_notify`.
+    UntilCleanClose,
+    /// Sans cadrage, et la connexion TCP finit **sans** `close_notify` :
+    /// ce que voit le client quand quelqu'un coupe en route.
+    UntilCut,
+}
+
+impl HttpsEcho {
+    fn new(pki: &Pki) -> Self {
+        Self::framed(pki, Framing::Chunked)
+    }
+
+    fn framed(pki: &Pki, framing: Framing) -> Self {
+        let mut conn = ServerConnection::new(server_config(pki)).unwrap();
+        conn.set_buffer_limit(None);
+        Self {
+            conn,
+            request: Vec::new(),
+            answered: false,
+            framing,
+        }
+    }
+
+    /// Le corps de la demande, une fois entière.
+    fn body(&self) -> Option<&[u8]> {
+        let end = self.request.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let head = std::str::from_utf8(&self.request[..end]).ok()?;
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))?
+            .parse()
+            .ok()?;
+        self.request.get(end..end + length)
+    }
+}
+
+impl TcpService for HttpsEcho {
+    fn exchange(&mut self, received: &[u8]) -> Vec<u8> {
+        let mut input = received;
+        while !input.is_empty() {
+            // Le clair est vidé à chaque tour : `rustls` refuse de lire
+            // tant que son tampon de clair (16 Kio) est plein, et un octet
+            // chiffré perdu ici fausserait toute la suite.
+            self.conn
+                .read_tls(&mut input)
+                .expect("le serveur lit ce que le client envoie");
+            if let Err(error) = self.conn.process_new_packets() {
+                panic!(
+                    "le serveur refuse ce que le client envoie : {error:?}, après {} octets de \
+                     demande déchiffrés",
+                    self.request.len()
+                );
+            }
+            let mut plain = Vec::new();
+            let _ = self.conn.reader().read_to_end(&mut plain);
+            self.request.extend_from_slice(&plain);
+        }
+        if !self.answered
+            && self.framing != Framing::Chunked
+            && let Some(body) = self.body().map(<[u8]>::to_vec)
+        {
+            let mut response = b"HTTP/1.1 200 OK\r\nServer: sans-cadrage\r\n\r\n".to_vec();
+            response.extend_from_slice(&body);
+            self.conn.writer().write_all(&response).unwrap();
+            if self.framing == Framing::UntilCleanClose {
+                self.conn.send_close_notify();
+            }
+            self.answered = true;
+        }
+        if !self.answered
+            && let Some(body) = self.body().map(<[u8]>::to_vec)
+        {
+            let mut response = b"HTTP/1.1 100 Continue\r\n\r\n\
+                HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                Transfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+            let mut rest = &body[..];
+            let mut n = 0_usize;
+            while !rest.is_empty() {
+                let size = (1 + (n * 7919) % 9000).min(rest.len());
+                n += 1;
+                // Quelques extensions, pas à chaque morceau : leur total
+                // est borné par l'analyseur (`Limits::chunk_padding`).
+                let extension = if n <= 8 {
+                    format!(";n={n}")
+                } else {
+                    String::new()
+                };
+                response.extend_from_slice(format!("{size:x}{extension}\r\n").as_bytes());
+                response.extend_from_slice(&rest[..size]);
+                response.extend_from_slice(b"\r\n");
+                rest = &rest[size..];
+            }
+            response
+                .extend_from_slice(format!("0\r\nX-Longueur: {}\r\n\r\n", body.len()).as_bytes());
+            self.conn.writer().write_all(&response).unwrap();
+            self.conn.send_close_notify();
+            self.answered = true;
+        }
+        let mut out = Vec::new();
+        while self.conn.wants_write() {
+            if self.conn.write_tls(&mut out).is_err() {
+                break;
+            }
+        }
+        out
+    }
+
+    fn finished(&self) -> bool {
+        self.answered && !self.conn.wants_write()
+    }
+}
+
+/// Poste un corps de `length` octets et vérifie qu'il revient entier, par
+/// morceaux que TLS et TCP coupent où ils veulent ; le client ne garde
+/// jamais le corps de la réponse dans l'analyseur.
+fn post_and_read_back(length: usize) {
+    use tourmaline_http::{BodyKind, Event, Limits, Origin, Request, RequestError, Response};
+    let pki = valid();
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(443, Box::new(HttpsEcho::new(&pki)));
+    let (mut manager, mut now) = online(lan);
+    let body: Vec<u8> = (0..length)
+        .map(|i| u8::try_from((i * 31 + i / 251) % 256).unwrap())
+        .collect();
+    // Une seule origine : le nom que TLS vérifie et l'en-tête `Host`.
+    let origin = Origin::https("site.test", 443).unwrap();
+    let request = Request {
+        method: "POST",
+        target: "/v1/messages",
+        origin,
+        headers: &[("content-type", "application/octet-stream")],
+        body: Some(u64::try_from(body.len()).unwrap()),
+    };
+    let mut tls =
+        TlsStream::https(manager.ip_mut(), GATEWAY, origin, config(roots_of(&pki))).unwrap();
+    // N6 : la session sait à qui elle parle ; une demande pour une autre
+    // origine (autre nom, autre port) n'est pas écrite.
+    for other in [
+        Origin::https("autre.test", 443).unwrap(),
+        Origin::https("site.test", 8443).unwrap(),
+        Origin::https("site.test.autre.test", 443).unwrap(),
+    ] {
+        let stranger = Request {
+            origin: other,
+            ..request
+        };
+        assert_eq!(tls.send_head(&stranger), Err(RequestError::OtherOrigin));
+    }
+    // Une demande mal formée non plus, et la casse du nom ne compte pas.
+    let bad = Request {
+        target: "sans barre",
+        ..request
+    };
+    assert_eq!(tls.send_head(&bad), Err(RequestError::Target));
+    let same = Request {
+        origin: Origin::https("SITE.test", 443).unwrap(),
+        ..request
+    };
+    assert_eq!(tls.send_head(&same), Ok(()));
+    let mut to_send = &body[..];
+    let mut parser = Response::answering(&request, Limits::DEFAULT);
+    let mut status = None;
+    let mut echoed = Vec::with_capacity(body.len());
+    let mut ended = false;
+    let mut most_held = 0;
+    let mut buffer = [0_u8; 4096];
+    for _ in 0..200_000 {
+        manager.poll(Instant::from_millis(now));
+        tls.poll(manager.ip_mut());
+        now += 10;
+        // Le corps part à son rythme, 16 Kio par tour.
+        let (piece, rest) = to_send.split_at(to_send.len().min(16 << 10));
+        tls.write(piece);
+        to_send = rest;
+        loop {
+            let n = tls.read(&mut buffer);
+            if n == 0 {
+                break;
+            }
+            let mut input = &buffer[..n];
+            loop {
+                let (used, event) = parser.feed(input).unwrap();
+                input = &input[used..];
+                most_held = most_held.max(parser.held());
+                match event {
+                    Some(Event::Head(head)) => {
+                        assert_eq!(head.body, BodyKind::Chunked);
+                        status = Some(head.status);
+                    }
+                    Some(Event::Data(data)) => echoed.extend_from_slice(data),
+                    Some(Event::End) => ended = true,
+                    None => break,
+                }
+            }
+            assert!(input.is_empty());
+        }
+        match tls.state() {
+            TlsState::Closed if tls.pending() == 0 => break,
+            TlsState::Failed(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    assert_eq!(status, Some(200));
+    assert!(ended);
+    assert!(tls.peer_closed());
+    assert_eq!(parser.end_of_stream(tls.peer_closed()), Ok(None));
+    assert_eq!(echoed.len(), body.len());
+    assert!(echoed == body, "corps rendu différent");
+    assert!(most_held <= 2 * Limits::DEFAULT.head, "{most_held}");
+}
+
+#[test]
+fn a_small_body_is_posted_and_read_back_in_chunks_over_tls() {
+    post_and_read_back(1_000);
+}
+
+#[test]
+fn a_megabyte_is_posted_and_read_back_in_chunks_over_tls() {
+    // Jalon J1 de la conception du client : une demande au corps de 1 Mo.
+    post_and_read_back(1 << 20);
+}
+
+#[test]
+fn an_empty_body_is_posted_and_an_empty_chunked_answer_read() {
+    post_and_read_back(0);
+}
+
+/// Poste un mot à un serveur qui répond **sans cadrage** et finit comme
+/// `framing` le dit ; rend le corps lu, ce que la session dit de la
+/// fermeture, et le verdict de l'analyseur une fois la connexion finie.
+fn read_until_the_connection_ends(
+    framing: Framing,
+) -> (
+    Vec<u8>,
+    bool,
+    Result<Option<tourmaline_http::Event<'static>>, tourmaline_http::HttpError>,
+) {
+    use tourmaline_http::{BodyKind, Event, Limits, Origin, Request, Response};
+    let pki = valid();
+    let server = HttpsEcho::framed(&pki, framing);
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(443, Box::new(server));
+    let (mut manager, mut now) = online(lan);
+    let origin = Origin::https("site.test", 443).unwrap();
+    let request = Request {
+        method: "POST",
+        target: "/",
+        origin,
+        headers: &[],
+        body: Some(16),
+    };
+    let mut tls =
+        TlsStream::https(manager.ip_mut(), GATEWAY, origin, config(roots_of(&pki))).unwrap();
+    tls.send_head(&request).unwrap();
+    tls.write(b"virement de 1000");
+    let mut parser = Response::answering(&request, Limits::DEFAULT);
+    let mut body = Vec::new();
+    let mut buffer = [0_u8; 512];
+    for _ in 0..6_000 {
+        manager.poll(Instant::from_millis(now));
+        tls.poll(manager.ip_mut());
+        now += 10;
+        loop {
+            let n = tls.read(&mut buffer);
+            if n == 0 {
+                break;
+            }
+            let mut input = &buffer[..n];
+            while !input.is_empty() {
+                let (used, event) = parser.feed(input).unwrap();
+                input = &input[used..];
+                match event {
+                    Some(Event::Head(head)) => assert_eq!(head.body, BodyKind::UntilClose),
+                    Some(Event::Data(data)) => body.extend_from_slice(data),
+                    Some(Event::End) => panic!("fin dite avant la fermeture"),
+                    None => {}
+                }
+            }
+        }
+        // La session finie et vidée : la connexion a fini.
+        if matches!(tls.state(), TlsState::Closed | TlsState::Failed(_)) && tls.pending() == 0 {
+            let clean = tls.peer_closed();
+            return (body, clean, parser.end_of_stream(clean));
+        }
+    }
+    panic!("la connexion ne finit pas : {:?}", tls.state());
+}
+
+#[test]
+fn a_body_without_framing_is_whole_when_the_server_said_its_end() {
+    use tourmaline_http::Event;
+    let (body, clean, verdict) = read_until_the_connection_ends(Framing::UntilCleanClose);
+    assert_eq!(body, b"virement de 1000");
+    assert!(clean);
+    assert_eq!(verdict, Ok(Some(Event::End)));
+}
+
+#[test]
+fn a_body_without_framing_is_truncated_when_the_connection_is_cut() {
+    // M1 de la relecture d'HTTP : TCP finit sans `close_notify`. Tous les
+    // octets sont pourtant arrivés : rien, sinon la fermeture propre, ne
+    // distingue ce cas d'une coupure au milieu.
+    let (body, clean, verdict) = read_until_the_connection_ends(Framing::UntilCut);
+    assert_eq!(body, b"virement de 1000");
+    assert!(!clean);
+    assert_eq!(verdict, Err(tourmaline_http::HttpError::Truncated));
+}
+
+#[test]
+fn a_session_we_closed_does_not_say_the_server_closed() {
+    // `TlsState::Closed` dit « le serveur a fermé, ou nous » : fermer de
+    // notre côté ne doit pas valoir un `close_notify` du serveur, sinon
+    // une réponse sans cadrage passerait pour entière.
+    let pki = valid();
+    let server = HttpsEcho::framed(&pki, Framing::UntilCleanClose);
+    let lan = Lan::new(LanConfig::default()).with_tcp_service(443, Box::new(server));
+    let (mut manager, mut now) = online(lan);
+    let mut tls = TlsStream::connect(
+        manager.ip_mut(),
+        GATEWAY,
+        443,
+        config(roots_of(&pki)),
+        "site.test",
+    )
+    .unwrap();
+    let mut closed = false;
+    for _ in 0..6_000 {
+        manager.poll(Instant::from_millis(now));
+        tls.poll(manager.ip_mut());
+        now += 10;
+        match tls.state() {
+            // Ouverte : on ferme sans rien demander, le serveur ne dit rien.
+            TlsState::Open if !closed => {
+                assert!(!tls.peer_closed());
+                tls.close();
+                closed = true;
+            }
+            TlsState::Closed => {
+                assert!(closed);
+                assert!(!tls.peer_closed(), "notre fermeture prise pour la sienne");
+                return;
+            }
+            TlsState::Failed(error) => panic!("{error:?}"),
+            _ => {}
+        }
+    }
+    panic!("la session ne se ferme pas : {:?}", tls.state());
+}

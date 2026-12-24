@@ -1,0 +1,15 @@
+[package]
+name = "tourmaline-http"
+description = "Client HTTP/1.1 de Tourmaline, sans entrée-sortie : écrire l'en-tête d'une demande, lire une réponse hostile de façon incrémentale et bornée (ligne d'état, en-têtes, corps par longueur, par morceaux ou jusqu'à la fermeture, rendu en flux)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zeroize.workspace = true

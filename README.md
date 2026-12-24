@@ -6,7 +6,7 @@ machine à états de connexion), l'authentification WPA2-Personnel, la pile
 TCP/IP et un client TLS 1.3. Le service du système, `reseau`, vit dans l'assemblage de Silex
 (dépôt `os`) ; la carte réseau, dans Quartz.
 
-État : 0.10.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
+État : 0.11.0 — gestionnaire de réseau, WPA2-Personnel côté client (MIC du
 message 3 vérifié sur les octets reçus depuis la 0.4.0 ; primitives prises
 dans la famille `legacy` d'Onyx depuis la 0.5.0), client TCP et, depuis la
 0.6.0, client TLS 1.3 (`tourmaline-tls`, rustls sur le fournisseur
@@ -140,6 +140,7 @@ DHCP, nom résolu et écho TCP vers l'hôte par la carte virtio-net de Quartz
 | `tourmaline-stack` | couche IP : `smoltcp` enveloppée (DHCPv4, client TCP à délais bornés) et résolveur DNS propre |
 | `tourmaline-wpa` | WPA2-Personnel côté client : clés, trames EAPOL-Key, élément RSN, supplicant (`Wpa2Supplicant`) |
 | `tourmaline-tls` | client TLS 1.3 : `rustls` sans entrée-sortie sur le fournisseur d'Onyx, porté par le TCP de `tourmaline-stack` ; racines publiques ; révocation par des CRL fournies (`RevocationLists`) |
+| `tourmaline-http` | client HTTP/1.1 sans entrée-sortie : en-tête d'une demande, réponse hostile lue de façon incrémentale et bornée (longueur, morceaux, jusqu'à la fermeture), corps rendu en flux |
 | `tourmaline-sim` | monde simulé des essais : réseau local (ARP, DHCP, DNS, serveur TCP de la passerelle — écho ou service branché, HTTPS dans les essais de TLS), faux câble, faux pilote Wi-Fi à points d'accès imaginaires qui mènent la vraie poignée de main (et les fautes d'un attaquant) ; jamais livré |
 
 Toutes sont `no_std` + `alloc`, sans `unsafe` (`#![forbid(unsafe_code)]`),
@@ -178,6 +179,100 @@ for crl in &crls {
 // Une seule liste refusée : Err(TlsError::RevocationListRefused(premier refus)).
 let config = client_config_with_revocation(&crypto, horloge, public_roots(), listes)?;
 ```
+
+## HTTP/1.1 (`tourmaline-http`, 0.11.0)
+
+Sans entrée-sortie, une seule dépendance (`zeroize`, pour effacer
+l'en-tête écrit) : des octets entrent, des octets
+sortent, l'appelant les porte (par `TlsStream` ou `TlsSession`).
+
+```rust,ignore
+// Une seule origine : la session en tire le nom que TLS vérifie, et
+// `send_head` refuse (`OtherOrigin`) une demande qui en nomme une autre.
+let origine = Origin::https("api.exemple.test", 443)?;
+let demande = Request {
+    method: "POST", target: "/v1/messages", origin: origine,
+    headers: &[("content-type", "application/json")],
+    body: Some(corps.len() as u64),      // le corps part ensuite, à son rythme
+};
+let mut tls = TlsStream::https(pile, adresse, origine, config)?;
+tls.send_head(&demande)?;                // refuse toute injection ; bloc effacé une fois écrit
+/* puis tls.write(morceau du corps) à chaque tour */
+
+let mut reponse = Response::answering(&demande, Limits::DEFAULT);
+let mut reste = &lus[..];                // ce que tls.read a rendu
+loop {
+    let (pris, evenement) = reponse.feed(reste)?;   // HttpError : définitive
+    reste = &reste[pris..];
+    match evenement {
+        Some(Event::Head(entete)) => { /* entete.status, entete.header("…") */ }
+        Some(Event::Data(octets)) => { /* une tranche de `lus`, sans copie */ }
+        Some(Event::End) => break,
+        None => break,                   // tout est pris : attendre la suite
+    }
+}
+// Connexion finie ET session vidée (tls.pending() == 0) :
+//   reponse.end_of_stream(tls.peer_closed())?
+// `Truncated` si la réponse n'était pas finie, ou si un corps sans cadrage
+// finit sans le `close_notify` du serveur.
+```
+
+**Un corps sans cadrage n'est entier qu'après une fermeture propre.** Sans
+`Content-Length` ni morceaux, la fin du corps est la fin de la connexion,
+et quiconque sur le chemin peut couper une connexion TCP : seul le
+`close_notify` de TLS, authentifié, dit que tout est arrivé.
+`end_of_stream(clean)` prend donc ce que dit `TlsStream::peer_closed()`
+(ou `TlsSession::peer_closed()`), vrai seulement si le `close_notify` du
+serveur a été reçu — `TlsState::Closed` ne suffit pas, il vaut aussi pour
+notre propre fermeture. L'appel se fait une fois tout le texte clair lu.
+
+**Rien de secret dans `Debug`** : ni valeur d'en-tête (clé, jeton, témoin
+de session), ni cible, ni nom d'hôte, ni corps ; des noms d'en-têtes et
+des longueurs. L'en-tête écrit (`EncodedHead`) tient dans un seul bloc de
+la taille exacte, effacé quand il est lâché.
+
+**Demande** : hôte = nom DNS ou adresse IPv4, port de 1 à 65 535 (écrit
+dans `Host` s'il n'est pas 443) ; cible sans fragment (`#` refusé), `*`
+pour `OPTIONS` seulement ; `CONNECT` refusé ; `POST`, `PUT` et `PATCH`
+sans corps écrivent `Content-Length: 0`.
+
+Tout ce qui vient du serveur est tenu pour hostile. Ce que l'analyseur
+garde est borné par `Limits`, quoi que le serveur envoie :
+
+| Borne | Défaut | Refus |
+|---|---|---|
+| ligne d'état et en-têtes | 16 Kio, 64 champs | `HeadTooLarge`, `TooManyHeaders` |
+| ligne de taille d'un morceau | 256 octets | `ChunkLineTooLong` |
+| taille d'un morceau | 16 Mio | `ChunkTooLarge` |
+| remplissage des lignes de morceau (zéros de tête, extensions) au-delà de 15 octets par ligne, sur toute la réponse | 1 Kio | `ChunkPadding` |
+| en-têtes de fin (lus et jetés) | 4 Kio | `TrailersTooLarge` |
+| réponses provisoires `1xx` sautées | 4 | `TooManyInterim` |
+| corps entier | sans plafond (flux) | `BodyTooLarge` |
+
+Le corps n'est jamais accumulé : chaque appel rend une tranche de
+l'entrée. Un flux d'événements (SSE) de longue durée passe sans que la
+mémoire grandisse (essai : 64 Mio en morceaux, jamais plus de 512 octets
+gardés). Au-delà de `Limits::body`, ce qui est rendu avant `BodyTooLarge`
+ne dépend pas de la découpe de l'entrée (le morceau qui déborderait est
+refusé dès sa taille ; sans cadrage, les octets permis puis l'erreur).
+Lecture stricte : fins de ligne `CR LF` seulement (un `LF` nu est refusé
+dès qu'il est lu), aucun
+caractère de contrôle dans un en-tête, ni ligne repliée ni espace avant
+les deux-points, `Content-Length` en chiffres et sans valeurs
+contradictoires, jamais avec `Transfer-Encoding`, qui ne peut être que
+`chunked`. Propriétés à graine fixe : toute découpe d'une réponse valable
+se lit de même ; 60 000 réponses abîmées et 40 000 suites d'octets au
+hasard ne font ni panique, ni boucle, ni mémoire au-delà de la borne, et
+rendent le même verdict en un bloc ou coupées.
+
+Non couvert : connexion réutilisée (une `Response` lit une réponse),
+redirections, compression (`Content-Encoding` est rendu tel quel : ne pas
+envoyer `Accept-Encoding`), `101`, `CONNECT`, adresses IPv6, échéances
+(**l'appelant doit en fixer une** : l'analyseur n'a pas d'horloge, et un
+serveur qui se tait au milieu d'une ligne ne produit aucune erreur ;
+`TlsStream::abort`), et le format SSE lui-même, qui se lit au-dessus. Le
+cadrage par morceaux coûte cinq octets au moins par morceau, que rien ne
+borne : des morceaux d'un octet sont le rythme légitime d'un flux.
 
 ## Révocation des certificats
 

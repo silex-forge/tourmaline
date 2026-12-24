@@ -12,6 +12,7 @@ publish.workspace = true
 onyx-rustls.workspace = true
 rustls.workspace = true
 rustls-webpki.workspace = true
+tourmaline-http.workspace = true
 tourmaline-link.workspace = true
 tourmaline-stack.workspace = true
 webpki-roots.workspace = true

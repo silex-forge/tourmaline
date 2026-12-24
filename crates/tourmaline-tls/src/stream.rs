@@ -8,11 +8,13 @@
 //! coupe tout de suite. Ce qui reste à l'appelant : l'échéance d'une
 //! session ouverte dont le serveur ne dit plus rien d'utile.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
 use rustls::ClientConfig;
+use tourmaline_http::{Origin, Request, RequestError};
 use tourmaline_link::Instant;
 use tourmaline_stack::{Stack, TCP_CLOSE_GRACE_MS, TcpId, TcpState};
 
@@ -30,6 +32,10 @@ pub const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
 pub struct TlsStream {
     tcp: TcpId,
     session: TlsSession,
+    /// Le nom que la session vérifie dans le certificat, et le port : ce
+    /// à quoi [`Self::send_head`] compare l'origine d'une demande.
+    server_name: String,
+    port: u16,
     /// Octets chiffrés pas encore acceptés par la connexion TCP.
     unsent: Vec<u8>,
     /// La connexion TCP est établie.
@@ -51,6 +57,11 @@ impl core::fmt::Debug for TlsStream {
         f.debug_struct("TlsStream")
             .field("tcp", &self.tcp)
             .field("session", &self.session)
+            .field(
+                "server_name",
+                &format_args!("<{} octets>", self.server_name.len()),
+            )
+            .field("port", &self.port)
             .field("unsent", &format_args!("<{} octets>", self.unsent.len()))
             .field("established", &self.established)
             .field("released", &self.released)
@@ -79,12 +90,50 @@ impl TlsStream {
         Ok(Self {
             tcp,
             session,
+            server_name: String::from(server_name),
+            port,
             unsent: Vec::new(),
             established: false,
             started: stack.now(),
             finished: None,
             released: false,
         })
+    }
+
+    /// Comme [`Self::connect`], pour HTTPS : le nom que TLS vérifie et le
+    /// port sortent de l'origine, la valeur même que porte la demande.
+    ///
+    /// # Errors
+    /// Ceux de [`Self::connect`].
+    pub fn https(
+        stack: &mut Stack,
+        address: Ipv4Addr,
+        origin: Origin<'_>,
+        config: Arc<ClientConfig>,
+    ) -> Result<Self, TlsError> {
+        Self::connect(stack, address, origin.port(), config, origin.server_name())
+    }
+
+    /// Écrit l'en-tête de `request` dans la session, **si son origine est
+    /// celle de la session** (même nom, à la casse près, et même port) :
+    /// une demande ne part pas vers un serveur dont le certificat a été
+    /// vérifié sous un autre nom. Rien n'est écrit en cas de refus. Le
+    /// corps suit par [`Self::write`], qui reste un flux d'octets et ne
+    /// vérifie rien.
+    ///
+    /// # Errors
+    /// [`RequestError::OtherOrigin`] pour une autre origine ; sinon ceux
+    /// de [`Request::encode_head`].
+    pub fn send_head(&mut self, request: &Request<'_>) -> Result<(), RequestError> {
+        let origin = request.origin;
+        if origin.port() != self.port
+            || !origin.server_name().eq_ignore_ascii_case(&self.server_name)
+        {
+            return Err(RequestError::OtherOrigin);
+        }
+        let head = request.encode_head()?;
+        self.write(&head);
+        Ok(())
     }
 
     /// Où en est la connexion.
@@ -198,6 +247,13 @@ impl TlsStream {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.session.pending()
+    }
+
+    /// Vrai si le serveur a fermé proprement (son `close_notify` a été
+    /// reçu) : voir [`TlsSession::peer_closed`].
+    #[must_use]
+    pub fn peer_closed(&self) -> bool {
+        self.session.peer_closed()
     }
 
     /// Lit le texte clair reçu ; rend le nombre d'octets lus.

@@ -1,5 +1,149 @@
 # Journal des versions de Tourmaline
 
+## 0.11.0 — 2026-12-24 · « HTTP, par morceaux et sans confiance »
+
+Nouvelle crate **`tourmaline-http`** : le client HTTP/1.1 que demandent le
+client natif de l'assistant (jalon J1 de sa conception) et Géode. `no_std` +
+`alloc`, sans entrée-sortie, une seule dépendance (`zeroize`, déjà dans
+l'espace de travail, pour effacer l'en-tête écrit). **Sujet sensible** (données
+hostiles) : à relire.
+
+- **Demande** : `Origin::https(hôte, port)` puis
+  `Request { method, target, origin, headers, body }` et `encode_head` —
+  ligne de demande, `Host`, en-têtes, `Content-Length` si un corps suit
+  (`Content-Length: 0` pour `POST`, `PUT` et `PATCH` sans corps). Le corps
+  est envoyé par l'appelant, à son rythme et sans copie. Tout ce qui
+  changerait le sens de la demande est refusé (`RequestError`) : fin de
+  ligne ou caractère de contrôle dans une valeur, nom qui n'est pas un
+  jeton, cible mal formée ou à fragment, `*` hors `OPTIONS`, `CONNECT`,
+  hôte qui n'est ni un nom DNS ni une adresse IPv4, port nul, en-têtes
+  réservés. L'`Origin` porte le nom que TLS vérifie **et** celui de
+  `Host` : `TlsStream::https(pile, adresse, origine, config)` ouvre la
+  session, `TlsStream::send_head(&demande)` écrit l'en-tête et refuse
+  (`RequestError::OtherOrigin`) une demande d'une autre origine.
+  `tourmaline-tls` dépend donc de `tourmaline-http`.
+- **Rien de secret dans `Debug`** (`Request`, `Origin`, `EncodedHead`,
+  `Header`, `Event`, `Response`) : noms d'en-têtes et longueurs seulement.
+  `encode_head` rend un `EncodedHead` : un seul bloc de la taille exacte,
+  comptée avant d'écrire, effacé quand il est lâché.
+- **Réponse** : `Response::feed` lit par morceaux de taille quelconque et
+  rend au plus un `Event` par appel — `Head` (code, en-têtes, forme du
+  corps), `Data` (une tranche de l'entrée, sans copie), `End`. Corps par
+  `Content-Length`, par morceaux (`chunked`, extensions et en-têtes de fin
+  lus et jetés) ou jusqu'à la fermeture ; `HEAD`, `204`, `205`, `304` sans
+  corps (`Response::answering` lit la méthode dans la demande) ; réponses
+  provisoires `1xx` sautées, `101` refusé.
+- **Un corps sans cadrage n'est entier qu'après une fermeture propre** :
+  `end_of_stream(clean)` rend `Truncated` si la connexion finit sans le
+  `close_notify` du serveur. `tourmaline-tls` le dit par
+  `TlsStream::peer_closed()` et `TlsSession::peer_closed()`, vrais
+  seulement si ce `close_notify` a été reçu (`TlsState::Closed` vaut
+  aussi pour notre propre fermeture). À appeler une fois la session
+  vidée.
+- **Bornes** (`Limits`) : en-tête (16 Kio, 64 champs), ligne de morceau
+  (256 octets), morceau (16 Mio), remplissage des lignes de morceau sur
+  toute la réponse (zéros de tête et extensions au-delà de quinze octets
+  par ligne, 1 Kio, `ChunkPadding`), taille de morceau de seize chiffres
+  au plus,
+  en-têtes de fin (4 Kio), réponses provisoires (4), corps entier (sans
+  plafond par défaut). Le corps n'est jamais accumulé : un flux SSE de
+  longue durée passe à mémoire constante. Au-delà de la borne du corps,
+  ce qui est rendu avant `BodyTooLarge` ne dépend pas de la découpe.
+- **Lecture stricte**, erreur définitive (`HttpError`) : `CR LF` seulement
+  (un `LF` nu est refusé dès qu'il est lu, dans l'en-tête comme dans une
+  ligne de morceau ou de fin), aucun caractère de contrôle, ni ligne repliée ni espace avant les
+  deux-points, `Content-Length` en chiffres, sans valeurs contradictoires
+  et jamais avec `Transfer-Encoding`, lequel ne peut être que `chunked`
+  (et jamais en HTTP/1.0).
+- **Essais** : 56 formes refusées, chacune en un bloc et octet par octet ;
+  réponse coupée court à chaque position (`Truncated`) ; propriétés à
+  graine fixe — 2 000 réponses valables lues de même quelle que soit la
+  découpe, 60 000 réponses abîmées et 40 000 suites aléatoires sans
+  panique, sans boucle, sans mémoire au-delà de la borne et au même verdict
+  en un bloc ou coupées ; 64 Mio de flux à mémoire constante ; de bout en
+  bout dans le réseau simulé (`tourmaline-tls`,
+  `a_megabyte_is_posted_and_read_back_in_chunks_over_tls`, et les mêmes à
+  corps vide et petit) : un corps de 1 Mo posté par TLS et rendu par
+  morceaux.
+- **Mutants** (`cargo mutants -p tourmaline-http`, hors de la porte) :
+  188 mutants, 27 non compilables, aucun survivant — 5 d'abord manqués
+  (borne des réponses provisoires, refus immédiat d'une ligne pleine,
+  mesure `held`), tués par deux essais ajoutés et un essai étendu. Ce
+  compte est celui d'avant la relecture ; les ajouts de la relecture ont
+  été jugés par mutations à la main (voir plus bas).
+- **Trouvé par la propriété des découpes** avant toute publication : la
+  borne des en-têtes de fin comptait deux fois la ligne en cours quand
+  l'entrée arrivait coupée, d'où un verdict différent selon la découpe
+  (`TrailersTooLarge` au lieu de `BadHeader`). Seules les lignes finies
+  sont maintenant comptées.
+- **Écarts à la conception du client** (`conception.md`, jalon J1, § 3.3 et
+  5.2) : pas de `gres-secu` (Tourmaline ne dépend pas de Grès ; la crate
+  n'a que `zeroize`) ; `httparse` n'est pas pris, même comme référence
+  d'essais (liste fermée de crates : la référence est la grammaire des RFC
+  9110 et 9112, écrite en cas d'essai) ; l'essai de bout en bout vit dans
+  les essais de `tourmaline-tls`, qui ont déjà le serveur HTTPS simulé, et
+  non dans `tourmaline-sim` ; le décodeur SSE n'est pas ici (la conception
+  le met dans `agate-proto`).
+
+- **Suites de la relecture indépendante** (tout traité, dans cette
+  version même) :
+  - *M1* — un corps sans cadrage coupé en route était rendu comme entier
+    (`End`) : `end_of_stream` prend maintenant la fermeture propre, et
+    `tourmaline-tls` la donne (`peer_closed`). Essais : l'analyseur seul,
+    et de bout en bout — un serveur qui finit TCP sans `close_notify`
+    donne `Truncated`, le même avec `close_notify` donne `End`, et une
+    session que nous fermons ne dit pas que le serveur a fermé.
+  - *M2* — `Debug` de `Request` montrait les valeurs d'en-têtes (la clé
+    d'API) : `Debug` masqué partout ; `encode_head` écrivait dans un
+    tampon qui grandissait, laissant des copies partielles dans le tas :
+    un seul bloc de taille exacte, effacé. Essai à graine fixe : 2 000
+    demandes écrites de même par une écriture indépendante.
+  - *m1* — `0\r\nX\n` passait pour la ligne vide de fin (deux octets) :
+    la ligne vide est `CR LF`, rien d'autre ; quatre formes à `LF` nu
+    ajoutées aux formes refusées.
+  - *m2* — 259 000 octets reçus pour 1 000 octets de corps : borne
+    `Limits::chunk_padding`. Ce qui reste : cinq octets par morceau.
+  - *m3* — octets rendus avant `BodyTooLarge` dépendant de la découpe :
+    corrigé, essai à chaque position de coupe.
+  - *m4, m5* — `Host` et nom vérifié par TLS en deux paramètres, hôte à
+    peine jugé (`]:[::` passait) : `Origin`.
+  - *m6* — `#` dans la cible, `*` pour toute méthode, `CONNECT` : refusés.
+  - *m7* — `Response::answering(&demande, …)` au lieu d'un booléen.
+  - *m8* — `Content-Length: 0`.
+  - *m9* — un `LF` nu dans l'en-tête attendait 16 Kio ou la fermeture :
+    refusé à l'octet lu ; l'obligation d'une échéance est écrite.
+  - *m10* — texte de cette entrée.
+  - Chaque garde ajoutée a été ôtée à la main pour voir un essai rougir
+    (22 mutations, toutes vues rouges). Pour la demande, le code corrigé
+    a été écrit avec ses essais : le rouge vient de ces mutations, non
+    d'un essai écrit avant.
+  - *Seconde relecture* (N5 à N8, tout traité ici) :
+    - *N5* — la borne de 1 Kio de remplissage, sur toute la réponse,
+      coupait un flux légitime : un serveur qui écrit ses tailles sur huit
+      chiffres était refusé au 171e morceau. Les quinze premiers octets
+      de remplissage de chaque ligne ne comptent plus
+      (`CHUNK_FREE_PADDING`), et une taille de plus de seize chiffres
+      n'en est plus une (`BadChunk`). Un serveur hostile fait lire vingt
+      et un octets par octet de corps au plus (six avec la borne
+      d'avant, 259 sans borne). Essai : 5 000 morceaux à tailles de huit et de seize
+      chiffres, borne exacte au-delà.
+    - *N6 (m4)* — `Host` et le nom vérifié par TLS n'étaient liés que
+      par convention (`TlsStream::connect` prenait une chaîne) :
+      `TlsStream::https` prend l'`Origin`, la session garde son nom et
+      son port, `TlsStream::send_head` refuse une demande d'une autre
+      origine. **Limite** : `TlsStream::write` reste un flux d'octets ;
+      qui y écrit lui-même `encode_head()` n'est pas contrôlé.
+    - *N7 (m5)* — `1.2.3.999`, `999`, `0x7f.1` passaient pour des noms :
+      ce qui finit par un nombre (décimal ou `0x…`) doit être une adresse
+      IPv4 entière et valable.
+    - *N8* — une réponse `205` sans cadrage attendait la fermeture : sans
+      corps, comme `204` et `304`.
+- **Ruptures depuis la version relue** (jamais publiée) : `Request.host`
+  devient `Request.origin` ; `encode_head` rend `EncodedHead` (se lit
+  comme `&[u8]`) ; `end_of_stream` prend `clean` ; `Limits` gagne
+  `chunk_padding` ; `HttpError::ChunkPadding` ;
+  `RequestError::OtherOrigin`.
+
 ## 0.10.0 — 2026-12-24 · « Rien ne tient sans fin, rien ne se devine »
 
 Suites de l'audit indépendant de la 0.9.1 : ses sept constats (T1 à T7),

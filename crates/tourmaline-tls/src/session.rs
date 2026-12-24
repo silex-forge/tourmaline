@@ -139,7 +139,10 @@ pub enum TlsState {
     Handshaking,
     /// Poignée de main finie, certificat accepté : le texte clair passe.
     Open,
-    /// Le serveur a fermé proprement (`close_notify`), ou nous.
+    /// Le serveur a fermé proprement (`close_notify`), ou nous : cet état
+    /// seul ne dit pas lequel. Pour savoir si le serveur a dit sa fin
+    /// (une réponse sans cadrage est-elle entière ?), voir
+    /// [`TlsSession::peer_closed`].
     Closed,
     /// Échec ; la session ne sert plus.
     Failed(TlsError),
@@ -160,6 +163,8 @@ pub struct TlsSession {
     plain_out: Plain,
     /// Fermeture demandée, pas encore envoyée.
     closing: bool,
+    /// Le `close_notify` du serveur a été reçu.
+    peer_closed: bool,
     state: TlsState,
 }
 
@@ -191,6 +196,7 @@ impl TlsSession {
             plain_in: Plain::new(),
             plain_out: Plain::new(),
             closing: false,
+            peer_closed: false,
             state: TlsState::Handshaking,
         };
         session.process();
@@ -207,6 +213,17 @@ impl TlsSession {
     #[must_use]
     pub fn pending(&self) -> usize {
         self.plain_in.len()
+    }
+
+    /// Vrai si le serveur a fermé **proprement** : son `close_notify`,
+    /// authentifié, a été reçu ; tout ce qu'il a envoyé est donc arrivé.
+    /// Faux si la session a fini autrement : connexion coupée (ce que
+    /// quiconque sur le chemin peut provoquer), échec, ou fermeture de
+    /// notre côté avant que le serveur ait dit la sienne. C'est la
+    /// réponse à donner à `Response::end_of_stream` de `tourmaline-http`.
+    #[must_use]
+    pub fn peer_closed(&self) -> bool {
+        self.peer_closed
     }
 
     /// Octets chiffrés reçus du serveur. À l'appelant de ne plus en donner
@@ -387,7 +404,12 @@ impl TlsSession {
                 // Rien de plus à écrire : on attend des octets reçus.
                 progress && discard > 0
             }
-            Ok(ConnectionState::PeerClosed | ConnectionState::Closed) => {
+            Ok(ConnectionState::PeerClosed) => {
+                self.peer_closed = true;
+                self.state = TlsState::Closed;
+                false
+            }
+            Ok(ConnectionState::Closed) => {
                 self.state = TlsState::Closed;
                 false
             }
